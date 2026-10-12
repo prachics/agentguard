@@ -1,7 +1,8 @@
-# IncidentIQ's agent behind AgentGuard. The diagnosis tools are open to the agent,
-# within bounds; the three actions are for an operator's key only and each waits
-# for a named approver (approvals need AGENTGUARD_DATABASE_URL). The gateway can be stricter
-# than the tools themselves: IncidentIQ allows up to 50 replicas, this policy 10.
+# IncidentIQ's agent behind AgentGuard, with IncidentIQ's own tool arguments. The
+# diagnosis tools are open to the agent within bounds; the three actions are for an
+# operator's key only and each waits for a named approver (approvals need
+# AGENTGUARD_DATABASE_URL and --admin). The gateway can be stricter than the tools
+# themselves: IncidentIQ allows up to 50 replicas, this policy 10.
 servers:
   incidentiq:
     command: npx
@@ -26,7 +27,7 @@ tools:
     args:
       properties:
         service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
-        metric_name: {type: string, pattern: "^[a-z0-9_]{1,60}$"}
+        metric_name: {type: [string, "null"], pattern: "^[a-z0-9_]{1,60}$"}   # null: every metric
         time_window: {type: string, pattern: "^[0-9]{1,3}[mhd]$"}
       required: [service]
       additionalProperties: false
@@ -55,7 +56,7 @@ tools:
     args:
       properties:
         query: {type: string, maxLength: 500}
-        service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
+        service: {type: [string, "null"], pattern: "^[a-z][a-z0-9-]{1,40}$"}
         limit: {type: integer, minimum: 1, maximum: 10}
       required: [query]
       additionalProperties: false
@@ -68,7 +69,7 @@ tools:
     args:
       properties:
         service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
-        instance_id: {type: string, maxLength: 80}
+        instance_id: {type: [string, "null"], maxLength: 80}   # null: a rolling restart
         reason: {type: string, minLength: 10, maxLength: 1000}
       required: [service, reason]
       additionalProperties: false

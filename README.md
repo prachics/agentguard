@@ -17,20 +17,22 @@ flowchart LR
     A[AI agent<br/>MCP client] -->|tools/list, tools/call| G
     subgraph G[AgentGuard]
         direction TB
-        P[Policy<br/>rule, role, argument schema] --> R[Rate limit]
-        R --> AP{Approval<br/>needed?}
+        P[Policy<br/>rule, role, argument schema] --> AP{Approval<br/>needed?}
+        AP -->|no, or approved| R[Rate limit]
     end
-    AP -->|no| U[(Upstream MCP servers<br/>stdio or HTTP)]
+    R --> U[(Upstream MCP servers<br/>stdio or HTTP)]
     AP -->|yes: held| DB[(Postgres<br/>approvals, audit log)]
     H[Approver<br/>admin API] -->|approve / deny| DB
     DB -->|NOTIFY| AP
-    G -.->|every decision| DB
+    G -.->|each decision| DB
 ```
 
 A call is checked against its tool's rule, the caller's role and the arguments'
-JSON Schema, then its rate limit; a write with `approval: true` waits in Postgres
-until a named approver decides it. Every decision, allowed or refused, goes to the
-append-only audit log. A tool with no rule is neither listed nor callable.
+JSON Schema; a write with `approval: true` then waits in Postgres until a named
+approver decides it; then the tool's rate limit applies. With a database configured,
+each decision, allowed or refused, is written to the append-only audit log (and to
+the gateway's log in any case; a refusal whose audit write fails is still refused).
+A tool with no rule is neither listed nor callable.
 
 ## Try it
 
@@ -166,12 +168,22 @@ each waits for an approver. The gateway is stricter than the tool where it matte
 IncidentIQ accepts up to 50 replicas, this policy 10.
 
 ```bash
-npx tsx src/cli.ts --config examples/incidentiq/agentguard.yaml --http 3333
+docker compose up -d                                   # Postgres, for approvals
+export AGENTGUARD_DATABASE_URL='postgresql://agentguard:agentguard_dev_password@127.0.0.1:5435/agentguard'
+export AGENTGUARD_ADMIN_KEYS='APPROVER-SECRET-123:alice:approver'
+export AGENTGUARD_KEYS='AGENT-SECRET-12345:incidentiq-agent:agent,OPERATOR-SECRET-1:on-call:operator'
+npx tsx src/cli.ts --config examples/incidentiq/agentguard.yaml --http 3333 --admin 3334
 ```
 
-`test/example.test.ts` checks that the policy covers exactly the server's tools and
-that the agent can read but not act, while an operator's scale to 50 is refused and
-one to 6 is held for approval.
+The agent connects to `http://127.0.0.1:3333/mcp` with its key and sees the five
+diagnosis tools; an operator's key also sees the three actions, and each action waits
+until an approver approves it through the admin API on 3334 (see Approvals above).
+
+`test/example.test.ts` checks the server and the policy against IncidentIQ's argument
+contract (every argument, which are required), that each action is hidden from and
+refused to the agent and held for approval for an operator, that out-of-bounds actions
+are refused, that a scale through the gateway does not run until it is approved and
+then runs once, and that the example starts from the command line.
 
 ## Prompt injection
 
