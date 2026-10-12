@@ -13,13 +13,15 @@ import {
   ListToolsRequestSchema,
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
-import type { Policy } from "./policy.js";
+import type { Caller, Policy } from "./policy.js";
 import type { Upstream } from "./upstream.js";
 
 export const SEPARATOR = "__";
 
 export interface AuditEvent {
   tool: string;
+  caller: string;
+  role?: string;
   allow: boolean;
   reason: string;
   at: string;
@@ -27,7 +29,10 @@ export interface AuditEvent {
 
 export type Audit = (event: AuditEvent) => void;
 
-export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audit = () => {}): Server {
+/** One gateway per agent connection, for one caller: what it lists and allows
+ * depends on who is asking. */
+export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audit = () => {},
+  caller: Caller = { name: "local" }): Server {
   const server = new Server(
     { name: "agentguard", version: "0.1.0" },
     { capabilities: { tools: {} } },
@@ -35,20 +40,21 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
 
   server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
     const tools = await catalog(upstreams, extra.signal);
-    return { tools: tools.filter((t) => policy.decide(t.name).allow) };
+    return { tools: tools.filter((t) => policy.visible(t.name, caller)) };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<CallToolResult> => {
     const name = request.params.name;
     const record = (decision: { allow: boolean; reason: string }) =>
-      audit({ tool: name, allow: decision.allow, reason: decision.reason, at: new Date().toISOString() });
+      audit({ tool: name, caller: caller.name, ...(caller.role ? { role: caller.role } : {}),
+        allow: decision.allow, reason: decision.reason, at: new Date().toISOString() });
     // The agent may cancel while the tool list is fetched; a write must not run after that.
     const cancelled = () => {
       const stopped = { allow: false, reason: "cancelled by the agent before it was forwarded" };
       record(stopped);
       return refusal(name, stopped.reason);
     };
-    const decision = policy.decide(name);
+    const decision = policy.decide(name, request.params.arguments, caller);
     if (!decision.allow) {
       record(decision);
       return refusal(name, decision.reason);
@@ -69,6 +75,12 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       return refusal(name, missing.reason);
     }
     if (extra.signal.aborted) return cancelled();
+    // Last, so that only calls about to be forwarded use up the allowance.
+    const admitted = policy.admit(name, caller);
+    if (!admitted.allow) {
+      record(admitted);
+      return refusal(name, admitted.reason);
+    }
     record(decision);
     // Passing the signal on tells the upstream when the agent cancels a running call.
     const result = await target.upstream.client.callTool(

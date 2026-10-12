@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
 import { z } from "zod";
+import { compileArgs } from "./policy.js";
 
 const StdioServer = z
   .object({
@@ -16,8 +17,35 @@ const StdioServer = z
 
 const HttpServer = z.object({ url: z.string().url() }).strict();
 
+const Rate = z
+  .object({
+    per_minute: z.number().positive().finite(),
+    // Calls that may be made at once; the rest of the minute's calls follow as it refills.
+    burst: z.number().int().min(1).optional(),
+  })
+  .strict();
+
 // `kind` is recorded but not yet acted on.
-const ToolRule = z.object({ allow: z.boolean(), kind: z.enum(["read", "write"]) }).strict();
+const ToolRule = z
+  .object({
+    allow: z.boolean(),
+    kind: z.enum(["read", "write"]),
+    // Only callers with one of these roles may see or call the tool; any caller if absent.
+    roles: z.array(z.string().min(1)).min(1).optional(),
+    // A JSON Schema the call's arguments must satisfy.
+    args: z.record(z.unknown()).optional(),
+    rate: Rate.optional(),
+  })
+  .strict()
+  .superRefine((rule, ctx) => {
+    if (rule.args === undefined) return;
+    try {
+      compileArgs(rule.args);
+    } catch (error) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["args"],
+        message: `not a valid JSON Schema: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  });
 
 export const ConfigSchema = z
   .object({

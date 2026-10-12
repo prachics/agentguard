@@ -93,6 +93,28 @@ describe("the command line", () => {
       ["files__read_file", true], ["files__delete_file", false]]);
   }, 30_000);
 
+  it("gives the stdio agent the role named by --role", async () => {
+    const names = async (...extra: string[]) => {
+      const transport = new StdioClientTransport({ command: "node",
+        args: [...CLI, "test/fixtures/roles.yaml", ...extra], stderr: "ignore" });
+      const agent = new Client({ name: "agent", version: "1.0.0" });
+      await agent.connect(transport);
+      try {
+        return (await agent.listTools()).tools.map((t) => t.name);
+      } finally {
+        await agent.close();
+      }
+    };
+    expect(await names("--role", "reader")).toEqual(["files__read_file"]);
+    expect(await names()).toEqual([]);
+  }, 30_000);
+
+  it("refuses --role over HTTP, where keys carry roles", async () => {
+    const { events, exited } = gateway("test/fixtures/roles.yaml", "--http", "0", "--role", "reader");
+    expect(await within(exited, 10_000)).toBe(1);
+    expect(String(events.find((e) => e.event === "failed")?.error)).toContain("--role is for stdio");
+  }, 30_000);
+
   it("stops, and stops its upstream, when the agent closes stdin", async () => {
     const { child, events, exited } = gateway("test/fixtures/stdio.yaml");
     await until(() => events.some((e) => e.event === "upstream"));

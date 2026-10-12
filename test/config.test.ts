@@ -14,11 +14,29 @@ tools:
     expect(config.tools.files__read_file).toEqual({ allow: true, kind: "read" });
   });
 
+  it("reads roles, an argument schema and a rate limit", () => {
+    const config = parseConfig(`
+servers: {}
+tools:
+  files__write_file:
+    allow: true
+    kind: write
+    roles: [writer]
+    args: {properties: {path: {type: string, pattern: "^notes/"}}, required: [path]}
+    rate: {per_minute: 10, burst: 2}
+`);
+    expect(config.tools.files__write_file).toMatchObject({ roles: ["writer"], rate: { per_minute: 10, burst: 2 } });
+  });
+
   it.each([
     ["an unknown key", "servers: {}\nrules: {}"],
     ["a server name that would break tool names", "servers:\n  Files_Server: {command: node}"],
     ["a rule without its kind", "servers: {}\ntools:\n  files__read_file: {allow: true}"],
     ["a server with neither command nor url", "servers:\n  files: {}"],
+    ["arguments that are not a JSON Schema",
+      "servers: {}\ntools:\n  f__x: {allow: true, kind: read, args: {properties: {p: {patern: x}}}}"],
+    ["a rate of zero", "servers: {}\ntools:\n  f__x: {allow: true, kind: read, rate: {per_minute: 0}}"],
+    ["an empty list of roles", "servers: {}\ntools:\n  f__x: {allow: true, kind: read, roles: []}"],
   ])("refuses %s", (_what, yaml) => {
     expect(() => parseConfig(yaml)).toThrow(/invalid configuration/);
   });

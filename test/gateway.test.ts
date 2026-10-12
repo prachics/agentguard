@@ -247,6 +247,48 @@ describe("the gateway", () => {
     }
   });
 
+  describe("with roles, argument rules and rate limits", () => {
+    const rules = {
+      files__read_file: { allow: true, kind: "read" as const, roles: ["reader", "writer"] },
+      files__write_file: {
+        allow: true, kind: "write" as const, roles: ["writer"],
+        args: { properties: { path: { type: "string", pattern: "^notes/" } }, required: ["path"] },
+        rate: { per_minute: 60, burst: 2 },
+      },
+    };
+    const writer = { name: "ci", role: "writer" };
+
+    it("lists and allows only what the caller's role may use", async () => {
+      const { agent, files, requests, audit } = await agentThroughGateway(rules,
+        { name: "dashboard", role: "reader" });
+      expect((await agent.listTools()).tools.map((t) => t.name)).toEqual(["files__read_file"]);
+      const write = await agent.callTool({ name: "files__write_file", arguments: { path: "notes/a", text: "x" } });
+      expect(text(write)).toBe("AgentGuard refused files__write_file: role reader may not call files__write_file");
+      expect(files.calls).toEqual([]);
+      expect(requests).not.toContain("tools/call");
+      expect(audit).toMatchObject([{ tool: "files__write_file", caller: "dashboard", role: "reader", allow: false }]);
+    });
+
+    it("refuses arguments outside the rule without reaching the upstream", async () => {
+      const { agent, files, audit } = await agentThroughGateway(rules, writer);
+      const result = await agent.callTool({ name: "files__write_file", arguments: { path: "/etc/passwd", text: "x" } });
+      expect(text(result)).toBe('AgentGuard refused files__write_file: arguments.path must match pattern "^notes/"');
+      expect(files.calls).toEqual([]);
+      expect(audit).toMatchObject([{ caller: "ci", allow: false }]);
+    });
+
+    it("stops a caller at the tool's rate limit, counting only calls it forwards", async () => {
+      const { agent, files, audit } = await agentThroughGateway(rules, writer, () => 0);
+      const call = (path: string) => agent.callTool({ name: "files__write_file", arguments: { path, text: "x" } });
+      await call("/not/allowed");                                   // refused by its arguments: not counted
+      const results = [await call("notes/a"), await call("notes/b"), await call("notes/c")];
+      expect(results.map((r) => r.isError ?? false)).toEqual([false, false, true]);
+      expect(text(results[2])).toContain("ci reached the limit of 60 calls a minute to files__write_file");
+      expect(files.calls).toEqual(['write_file notes/a "x"', 'write_file notes/b "x"']);
+      expect(audit.map((e) => e.allow)).toEqual([false, true, true, false]);
+    });
+  });
+
   it("forwards an allowed write", async () => {
     const { agent, files } = await agentThroughGateway(RULES);
     const result = await agent.callTool({ name: "files__write_file",

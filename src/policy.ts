@@ -1,4 +1,9 @@
-/** Whether a tool call may go ahead, and why. Deny by default. */
+/**
+ * Whether a tool call may go ahead, and why. Deny by default. A call is checked,
+ * in order, against: the tool's rule, the caller's role, the arguments' schema,
+ * and, once it is about to be forwarded, the tool's rate limit for that caller.
+ */
+import { Ajv, type ValidateFunction } from "ajv";
 import type { Rule } from "./config.js";
 
 export interface Decision {
@@ -6,13 +11,81 @@ export interface Decision {
   reason: string;
 }
 
-export class Policy {
-  constructor(private readonly rules: Record<string, Rule>) {}
+/** Who is calling: an API key's name and role over HTTP, the --role given over stdio. */
+export interface Caller {
+  name: string;
+  role?: string;
+}
 
-  decide(tool: string): Decision {
+// Strict: a misspelt keyword in a rule's schema ("patern") is a configuration
+// error, not a constraint that silently never applies.
+const ajv = new Ajv({ strict: true, allErrors: false });
+
+/** A rule's argument schema; arguments are always an object, so it need not say so. */
+export function compileArgs(schema: Record<string, unknown>): ValidateFunction {
+  return ajv.compile({ type: "object", ...schema });
+}
+
+export class Policy {
+  private readonly validators = new Map<string, ValidateFunction>();
+  private readonly buckets = new Map<string, { tokens: number; at: number }>();
+
+  constructor(
+    private readonly rules: Record<string, Rule>,
+    private readonly clock: () => number = () => performance.now() / 1000,
+  ) {
+    for (const [tool, rule] of Object.entries(rules)) {
+      if (rule.args !== undefined) this.validators.set(tool, compileArgs(rule.args));
+    }
+  }
+
+  /** Whether the caller may see the tool in a listing: by its rule and role alone. */
+  visible(tool: string, caller: Caller): boolean {
+    const rule = this.rules[tool];
+    return rule !== undefined && rule.allow && this.hasRole(rule, caller);
+  }
+
+  /** Everything but the rate limit, which only a call about to be forwarded uses up. */
+  decide(tool: string, args: unknown, caller: Caller): Decision {
     const rule = this.rules[tool];
     if (!rule) return { allow: false, reason: `no rule for ${tool}; denied by default` };
     if (!rule.allow) return { allow: false, reason: `${tool} is denied by policy` };
+    if (!this.hasRole(rule, caller)) {
+      const who = caller.role ? `role ${caller.role}` : "a caller without a role";
+      return { allow: false, reason: `${who} may not call ${tool}` };
+    }
+    const validate = this.validators.get(tool);
+    if (validate && !validate(args ?? {})) {
+      const [error] = validate.errors ?? [];
+      const where = `arguments${(error?.instancePath ?? "").replaceAll("/", ".")}`;
+      return { allow: false, reason: `${where} ${error?.message ?? "are not allowed"}` };
+    }
     return { allow: true, reason: `${tool} is allowed (${rule.kind})` };
+  }
+
+  /** Take one call from the caller's allowance for the tool, if it has a rate limit. */
+  admit(tool: string, caller: Caller): Decision {
+    const rate = this.rules[tool]?.rate;
+    if (!rate) return { allow: true, reason: "no rate limit" };
+    const capacity = rate.burst ?? Math.ceil(rate.per_minute);
+    const perSecond = rate.per_minute / 60;
+    const key = JSON.stringify([tool, caller.name]);
+    const now = this.clock();
+    const bucket = this.buckets.get(key) ?? { tokens: capacity, at: now };
+    bucket.tokens = Math.min(capacity, bucket.tokens + Math.max(0, now - bucket.at) * perSecond);
+    bucket.at = now;
+    this.buckets.set(key, bucket);
+    if (bucket.tokens < 1) {
+      const wait = Math.ceil((1 - bucket.tokens) / perSecond);
+      return { allow: false,
+        reason: `${caller.name} reached the limit of ${rate.per_minute} calls a minute to ${tool}; ` +
+          `try again in ${wait} s` };
+    }
+    bucket.tokens -= 1;
+    return { allow: true, reason: "within its rate limit" };
+  }
+
+  private hasRole(rule: Rule, caller: Caller): boolean {
+    return rule.roles === undefined || (caller.role !== undefined && rule.roles.includes(caller.role));
   }
 }

@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createGateway } from "../src/gateway.js";
 import { Policy } from "../src/policy.js";
 import { type HttpGateway, type HttpOptions, serveHttp } from "../src/serve.js";
+import type { Rule } from "../src/config.js";
+import { Keys } from "../src/keys.js";
 import { connect, transportFor } from "../src/upstream.js";
 import { filesServer, inMemoryUpstream, text } from "./helpers.js";
 
@@ -15,15 +17,17 @@ afterEach(async () => {
 
 const READ = { files__read_file: { allow: true, kind: "read" as const } };
 
-async function start(options: HttpOptions = {}) {
+async function start(options: HttpOptions = {}, rules: Record<string, Rule> = READ) {
   const { upstream } = await inMemoryUpstream("files", filesServer().server);
-  const http = await serveHttp(() => createGateway([upstream], new Policy(READ)), 0, options);
+  const http = await serveHttp((caller) => createGateway([upstream], new Policy(rules), undefined, caller),
+    0, options);
   open.push(http);
   return { url: `http://127.0.0.1:${http.port}/mcp`, port: http.port, http };
 }
 
-async function agent(url: string) {
-  const transport = new StreamableHTTPClientTransport(new URL(url));
+async function agent(url: string, key?: string) {
+  const transport = new StreamableHTTPClientTransport(new URL(url),
+    key ? { requestInit: { headers: { authorization: `Bearer ${key}` } } } : undefined);
   const client = new Client({ name: "agent", version: "1.0.0" });
   await client.connect(transport);
   return { client, transport };
@@ -145,5 +149,45 @@ describe("serving over Streamable HTTP", () => {
       .toBe("contents of c");
     await client.close();
     await upstream.client.close();
+  });
+
+  describe("with API keys", () => {
+    const WRITER = "w".repeat(24);
+    const READER = "r".repeat(24);
+    const keys = Keys.parse(`${WRITER}:ci:writer,${READER}:dashboard:reader`);
+    const rules: Record<string, Rule> = {
+      files__read_file: { allow: true, kind: "read", roles: ["reader", "writer"] },
+      files__write_file: { allow: true, kind: "write", roles: ["writer"] },
+    };
+
+    it("refuses a request without a known key", async () => {
+      const { url } = await start({ keys }, rules);
+      const none = await initialize(url);
+      expect(none.status).toBe(401);
+      expect(none.headers.get("www-authenticate")).toBe("Bearer");
+      expect((await initialize(url, { authorization: `Bearer ${"x".repeat(24)}` })).status).toBe(401);
+    });
+
+    it("shows each key the tools its role may use", async () => {
+      const { url } = await start({ keys }, rules);
+      const names = async (key: string) =>
+        (await (await agent(url, key)).client.listTools()).tools.map((t) => t.name).sort();
+      expect(await names(WRITER)).toEqual(["files__read_file", "files__write_file"]);
+      expect(await names(READER)).toEqual(["files__read_file"]);
+    });
+
+    it("keeps a session to the key that opened it", async () => {
+      const { url } = await start({ keys }, rules);
+      const opened = await initialize(url, { authorization: `Bearer ${READER}` });
+      const session = opened.headers.get("mcp-session-id") ?? "";
+      await opened.text();
+      const borrowed = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+          authorization: `Bearer ${WRITER}`, "mcp-session-id": session, "mcp-protocol-version": "2025-06-18" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      expect(borrowed.status).toBe(403);
+    });
   });
 });

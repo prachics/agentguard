@@ -7,5 +7,14 @@ servers:
 
 tools:
   files__read_file: {allow: true, kind: read}
-  files__write_file: {allow: true, kind: write}
+  files__write_file:
+    allow: true
+    kind: write
+    args:                       # a JSON Schema the call's arguments must satisfy
+      properties:
+        path: {type: string, pattern: "^[\\w.-]+$"}    # a file name, no directories
+        text: {type: string, maxLength: 10000}
+      required: [path, text]
+      additionalProperties: false
+    rate: {per_minute: 10}
   files__delete_file: {allow: false, kind: write}

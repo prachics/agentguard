@@ -1,7 +1,7 @@
 /**
  * Serving the gateway over Streamable HTTP: one gateway session per client,
- * created on its initialize request. Bound to localhost by default, since there
- * is no caller authentication yet.
+ * created on its initialize request. With API keys, every request must carry one,
+ * and a session belongs to the key that opened it. Bound to localhost by default.
  *
  * Loopback alone does not keep browsers out: a page can rebind its own hostname to
  * 127.0.0.1 and call the server with that hostname in Host, or call it directly
@@ -19,6 +19,8 @@ import type { AddressInfo } from "node:net";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import type { Keys } from "./keys.js";
+import type { Caller } from "./policy.js";
 
 const MAX_BODY_BYTES = 1_000_000;
 /** How long a stopping server waits for connections to end before cutting them. */
@@ -31,7 +33,11 @@ export interface HttpOptions {
   /** A session unused this long is closed. */
   idleSeconds?: number;
   maxSessions?: number;
+  /** Without keys every caller is anonymous, with no role. */
+  keys?: Keys;
 }
+
+const ANONYMOUS: Caller = { name: "anonymous" };
 
 export interface HttpGateway {
   server: HttpServer;
@@ -42,11 +48,12 @@ export interface HttpGateway {
 
 interface Session {
   transport: StreamableHTTPServerTransport;
+  caller: Caller;
   lastSeen: number;
 }
 
 export async function serveHttp(
-  makeServer: () => Server,
+  makeServer: (caller: Caller) => Server,
   port: number,
   options: HttpOptions = {},
 ): Promise<HttpGateway> {
@@ -64,12 +71,22 @@ export async function serveHttp(
         res.writeHead(404).end();
         return;
       }
+      let caller = ANONYMOUS;
+      if (options.keys) {
+        const found = options.keys.find(req.headers.authorization);
+        if (!found) return reply(res, 401, "missing or unknown API key", { "www-authenticate": "Bearer" });
+        caller = found;
+      }
       const body = req.method === "POST" ? await readJson(req) : undefined;
       const id = req.headers["mcp-session-id"];
       let session = typeof id === "string" ? sessions.get(id) : undefined;
       // An unknown session ID is a session that ended or expired: 404 tells the client
       // to initialize again without it (MCP Streamable HTTP, session management).
       if (id !== undefined && !session) return reply(res, 404, "session not found");
+      // Another key may not use a session: it would act with that session's role.
+      if (session && (session.caller.name !== caller.name || session.caller.role !== caller.role)) {
+        return reply(res, 403, "the session belongs to another API key");
+      }
       if (!session) {
         if (req.method !== "POST" || !isInitializeRequest(body)) {
           return reply(res, 400, "no such session; start with an initialize request");
@@ -78,14 +95,14 @@ export async function serveHttp(
         const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sessionId) => {
-            sessions.set(sessionId, { transport, lastSeen: Date.now() });
+            sessions.set(sessionId, { transport, caller, lastSeen: Date.now() });
           },
         });
         transport.onclose = () => {
           if (transport.sessionId) sessions.delete(transport.sessionId);
         };
-        await makeServer().connect(transport);
-        session = { transport, lastSeen: Date.now() };
+        await makeServer(caller).connect(transport);
+        session = { transport, caller, lastSeen: Date.now() };
       }
       session.lastSeen = Date.now();
       await session.transport.handleRequest(req, res, body);
@@ -147,8 +164,9 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-function reply(res: ServerResponse, status: number, message: string): void {
-  res.writeHead(status, { "content-type": "application/json" }).end(
+function reply(res: ServerResponse, status: number, message: string,
+  headers: Record<string, string> = {}): void {
+  res.writeHead(status, { "content-type": "application/json", ...headers }).end(
     JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message }, id: null }),
   );
 }

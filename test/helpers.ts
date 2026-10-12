@@ -5,7 +5,7 @@ import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server
 import { z } from "zod";
 import type { Rule } from "../src/config.js";
 import { type AuditEvent, createGateway } from "../src/gateway.js";
-import { Policy } from "../src/policy.js";
+import { type Caller, Policy } from "../src/policy.js";
 import { connect } from "../src/upstream.js";
 
 export interface Files {
@@ -50,12 +50,13 @@ export async function inMemoryUpstream(name: string, server: { connect: McpServe
   return { upstream, requests };
 }
 
-export async function agentThroughGateway(rules: Record<string, Rule>) {
+export async function agentThroughGateway(rules: Record<string, Rule>,
+  caller: Caller = { name: "local" }, clock?: () => number) {
   const files = filesServer();
   const { upstream, requests } = await inMemoryUpstream("files", files.server);
 
   const audit: AuditEvent[] = [];
-  const gateway = createGateway([upstream], new Policy(rules), (e) => audit.push(e));
+  const gateway = createGateway([upstream], new Policy(rules, clock), (e) => audit.push(e), caller);
   const [agentSide, gatewaySide] = InMemoryTransport.createLinkedPair();
   await gateway.connect(gatewaySide);
   const agent = new Client({ name: "agent", version: "1.0.0" });

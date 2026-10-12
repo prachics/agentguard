@@ -4,8 +4,12 @@
   "description": "A gateway between an AI agent and its MCP tools: every tool call is checked against a policy first.",
   "type": "module",
   "private": true,
-  "engines": { "node": ">=22" },
-  "bin": { "agentguard": "dist/cli.js" },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "agentguard": "dist/cli.js"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
@@ -14,6 +18,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.31.0",
+    "ajv": "8.20.0",
     "yaml": "2.8.4",
     "zod": "3.25.76"
   },

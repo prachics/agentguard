@@ -11,6 +11,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { loadConfig } from "./config.js";
 import { createGateway } from "./gateway.js";
 import { Policy } from "./policy.js";
+import { Keys } from "./keys.js";
 import { type HttpGateway, serveHttp } from "./serve.js";
 import { connect, transportFor, type Upstream } from "./upstream.js";
 
@@ -37,7 +38,11 @@ process.on("SIGINT", () => void stop(0));
 process.on("SIGTERM", () => void stop(0));
 
 const { values } = parseArgs({
-  options: { config: { type: "string", default: "agentguard.yaml" }, http: { type: "string" } },
+  options: {
+    config: { type: "string", default: "agentguard.yaml" },
+    http: { type: "string" },
+    role: { type: "string" },   // the stdio caller's role; HTTP callers get theirs from their key
+  },
 });
 
 // Over stdio, stdin is read from the start, so the agent closing it is noticed while
@@ -59,13 +64,18 @@ async function start(): Promise<void> {
   }
   if (stopping) return;
   const policy = new Policy(config.tools);
-  const makeGateway = () => createGateway(upstreams, policy, log);
   if (values.http) {
-    http = await serveHttp(makeGateway, Number(values.http));
+    if (values.role) throw new Error("--role is for stdio; over HTTP, roles come from AGENTGUARD_KEYS");
+    const spec = process.env.AGENTGUARD_KEYS;
+    const keys = spec ? Keys.parse(spec) : undefined;
+    if (!keys) log({ event: "warning", message: "AGENTGUARD_KEYS is not set: HTTP callers are anonymous" });
+    http = await serveHttp((caller) => createGateway(upstreams, policy, log, caller), Number(values.http),
+      { keys });
     log({ event: "listening", url: `http://127.0.0.1:${http.port}/mcp` });
   } else {
     stdio = new StdioServerTransport(input, process.stdout);
-    await makeGateway().connect(stdio);
+    const caller = { name: "stdio", ...(values.role ? { role: values.role } : {}) };
+    await createGateway(upstreams, policy, log, caller).connect(stdio);
   }
 }
 
