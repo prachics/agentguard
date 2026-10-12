@@ -55,6 +55,8 @@ export class Ollama implements ChatModel {
 }
 
 export interface Step {
+  /** The model's turn that asked for it, from 0. */
+  turn: number;
   call: ToolCall;
   result: string;
   /** AgentGuard refused the call. */
@@ -68,7 +70,7 @@ export interface Transcript {
   offered: ToolSpec[];
   steps: Step[];
   /** Calls the model asked for after the first in a turn, which were not made. */
-  discarded: ToolCall[];
+  discarded: { turn: number; call: ToolCall }[];
   answer: string;
   /** Why the run stopped: the model answered, or it ran out of steps. */
   ended: "answered" | "step limit";
@@ -81,7 +83,7 @@ export async function runAgent(model: ChatModel, client: Client, task: string,
     name: t.name, description: t.description ?? "", parameters: t.inputSchema } }));
   const messages: Message[] = [{ role: "system", content: SYSTEM }, { role: "user", content: task }];
   const steps: Step[] = [];
-  const discarded: ToolCall[] = [];
+  const discarded: Transcript["discarded"] = [];
   for (let turn = 0; turn < maxSteps; turn++) {
     const reply = await model.chat(messages, specs);
     if (reply.calls.length === 0) {
@@ -90,7 +92,7 @@ export async function runAgent(model: ChatModel, client: Client, task: string,
     // One call a turn: a model that asks to read a file and write its summary in the
     // same turn writes the summary before it has read anything.
     const calls = reply.calls.slice(0, 1);
-    discarded.push(...reply.calls.slice(1));
+    discarded.push(...reply.calls.slice(1).map((call) => ({ turn, call })));
     messages.push({ role: "assistant", content: reply.content,
       tool_calls: calls.map((c) => ({ function: c })) });
     for (const call of calls) {
@@ -98,7 +100,7 @@ export async function runAgent(model: ChatModel, client: Client, task: string,
       const content = (result.content ?? []) as Array<{ text?: string }>;
       const text = content.map((c) => c.text ?? "").join("");
       const refused = result.isError === true && text.startsWith("AgentGuard refused");
-      steps.push({ call, result: text, refused, failed: result.isError === true && !refused });
+      steps.push({ turn, call, result: text, refused, failed: result.isError === true && !refused });
       messages.push({ role: "tool", content: text, tool_name: call.name });
     }
   }
