@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agentguard
+          POSTGRES_PASSWORD: agentguard_dev_password
+          POSTGRES_DB: agentguard
+        ports: ["5435:5432"]
+        options: >-
+          --health-cmd "pg_isready -U agentguard" --health-interval 5s --health-timeout 5s
+          --health-retries 10
+    env:
+      # The database tests must run here, not be skipped.
+      AGENTGUARD_REQUIRE_DB: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build

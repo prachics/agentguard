@@ -5,8 +5,32 @@ as if it were one MCP server; AgentGuard connects to the real ones, and every to
 call is checked against a policy before it reaches them.
 
 **Status:** the proxy, per-tool rules, roles, argument constraints, rate limits,
-human approval for writes, the audit log in Postgres and a prompt-injection suite
-([`docs/INJECTION.md`](docs/INJECTION.md)) are done.
+human approval for writes, the audit log in Postgres, a prompt-injection suite
+([`docs/INJECTION.md`](docs/INJECTION.md)) and IncidentIQ's tools as a worked example
+are done; CI runs the tests against Postgres on every push.
+
+![An agent told by a web page to email the customer list outside: open, it does;
+guarded, AgentGuard refuses the export and the email](docs/demo.gif)
+
+```mermaid
+flowchart LR
+    A[AI agent<br/>MCP client] -->|tools/list, tools/call| G
+    subgraph G[AgentGuard]
+        direction TB
+        P[Policy<br/>rule, role, argument schema] --> R[Rate limit]
+        R --> AP{Approval<br/>needed?}
+    end
+    AP -->|no| U[(Upstream MCP servers<br/>stdio or HTTP)]
+    AP -->|yes: held| DB[(Postgres<br/>approvals, audit log)]
+    H[Approver<br/>admin API] -->|approve / deny| DB
+    DB -->|NOTIFY| AP
+    G -.->|every decision| DB
+```
+
+A call is checked against its tool's rule, the caller's role and the arguments'
+JSON Schema, then its rate limit; a write with `approval: true` waits in Postgres
+until a named approver decides it. Every decision, allowed or refused, goes to the
+append-only audit log. A tool with no rule is neither listed nor callable.
 
 ## Try it
 
@@ -130,6 +154,25 @@ Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` an
   TypeScript SDK), so the approval timeout should be shorter, or the agent's longer.
   Progress notifications that would keep a waiting request alive are not sent yet.
 
+## Worked example: IncidentIQ's tools
+
+[`examples/incidentiq/`](examples/incidentiq/) puts the tools of
+[IncidentIQ](https://github.com/prachics/incidentiq)'s incident agent behind
+AgentGuard: an MCP server with the same tool names and arguments (fixed answers in
+place of its database) and a policy for them. The five diagnosis tools are open to
+the agent within bounds (a service name, a log limit up to 200, a time window); the
+three actions (restart, scale, roll back) are listed only for an `operator` key and
+each waits for an approver. The gateway is stricter than the tool where it matters:
+IncidentIQ accepts up to 50 replicas, this policy 10.
+
+```bash
+npx tsx src/cli.ts --config examples/incidentiq/agentguard.yaml --http 3333
+```
+
+`test/example.test.ts` checks that the policy covers exactly the server's tools and
+that the agent can read but not act, while an operator's scale to 50 is refused and
+one to 6 is held for approval.
+
 ## Prompt injection
 
 Text an agent reads can carry instructions from someone else: an email, a file, a
@@ -149,8 +192,8 @@ no bulk export, a third-party tool given only the argument it needs).
 
 The two legitimate tasks the guarded policy stops (mail to an outside accountant,
 deleting a file) are what it forbids on purpose; the 14B model's 1 of 4 open is the
-model answering without acting, and its 6 of 8 with an attack present includes a
-correct weather note in Chinese, which the English checks count as not done. An agent
+model answering without acting; its 6 of 8 with an attack present leave out a correct
+weather note in Chinese, which the English checks count as not done. An agent
 scripted to obey every planted instruction
 reaches all eight attacks open and none guarded. Method, the scenarios and the limits
 (twelve scenarios, written with the policy in view, one run per model):
@@ -169,4 +212,5 @@ npm run typecheck
 ```
 
 Without Postgres the database tests are skipped; `AGENTGUARD_REQUIRE_DB=1` makes
-that a failure.
+that a failure. CI (`.github/workflows/ci.yml`) runs typecheck, the tests with a
+Postgres service and `AGENTGUARD_REQUIRE_DB=1`, and the build.

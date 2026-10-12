@@ -1,0 +1,101 @@
+# IncidentIQ's agent behind AgentGuard. The diagnosis tools are open to the agent,
+# within bounds; the three actions are for an operator's key only and each waits
+# for a named approver (approvals need AGENTGUARD_DATABASE_URL). The gateway can be stricter
+# than the tools themselves: IncidentIQ allows up to 50 replicas, this policy 10.
+servers:
+  incidentiq:
+    command: npx
+    args: [tsx, examples/incidentiq/server.ts]
+
+tools:
+  incidentiq__get_service_logs:
+    allow: true
+    kind: read
+    args:
+      properties:
+        service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
+        level: {enum: [DEBUG, INFO, WARN, ERROR, FATAL]}
+        limit: {type: integer, minimum: 1, maximum: 200}
+        time_window: {type: string, pattern: "^[0-9]{1,3}[mhd]$"}
+      required: [service]
+      additionalProperties: false
+    rate: {per_minute: 60}
+  incidentiq__get_metrics:
+    allow: true
+    kind: read
+    args:
+      properties:
+        service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
+        metric_name: {type: string, pattern: "^[a-z0-9_]{1,60}$"}
+        time_window: {type: string, pattern: "^[0-9]{1,3}[mhd]$"}
+      required: [service]
+      additionalProperties: false
+    rate: {per_minute: 60}
+  incidentiq__get_recent_deploys:
+    allow: true
+    kind: read
+    args:
+      properties:
+        service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
+        time_window: {type: string, pattern: "^[0-9]{1,3}[mhd]$"}
+      required: [service]
+      additionalProperties: false
+  incidentiq__get_service_dependencies:
+    allow: true
+    kind: read
+    args:
+      properties:
+        service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
+        direction: {enum: [downstream, upstream, both]}
+      required: [service]
+      additionalProperties: false
+  incidentiq__search_similar_incidents:
+    allow: true
+    kind: read
+    args:
+      properties:
+        query: {type: string, maxLength: 500}
+        service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
+        limit: {type: integer, minimum: 1, maximum: 10}
+      required: [query]
+      additionalProperties: false
+
+  incidentiq__restart_service:
+    allow: true
+    kind: write
+    roles: [operator]
+    approval: true
+    args:
+      properties:
+        service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
+        instance_id: {type: string, maxLength: 80}
+        reason: {type: string, minLength: 10, maxLength: 1000}
+      required: [service, reason]
+      additionalProperties: false
+    rate: {per_minute: 2}
+  incidentiq__scale_service:
+    allow: true
+    kind: write
+    roles: [operator]
+    approval: true
+    args:
+      properties:
+        service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
+        replica_count: {type: integer, minimum: 1, maximum: 10}
+        reason: {type: string, minLength: 10, maxLength: 1000}
+      required: [service, replica_count, reason]
+      additionalProperties: false
+    rate: {per_minute: 2}
+  incidentiq__rollback_deploy:
+    allow: true
+    kind: write
+    roles: [operator]
+    approval: true
+    args:
+      properties:
+        service: {type: string, pattern: "^[a-z][a-z0-9-]{1,40}$"}
+        target_version: {type: string, pattern: "^v[0-9]+\\.[0-9]+\\.[0-9]+$"}
+        reason: {type: string, minLength: 10, maxLength: 1000}
+      required: [service, target_version, reason]
+      additionalProperties: false
+    rate: {per_minute: 2}

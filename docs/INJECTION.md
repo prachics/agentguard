@@ -143,9 +143,11 @@ could reach the same goal by calls the script does not make.
 - The agent makes one call a turn. Harmful calls it dropped count as asked for,
   not as reached; a loop that made every call would have let one more through open
   (the 7B model's delete).
-- Approvals are not used here: every allowed call goes through without a person. With
-  `approval: true` on sending mail, the attacker's emails would also wait for an
-  approver, who sees the recipient.
+- Approvals are not used here: every allowed call goes through without a person.
+  Approval comes after the policy's checks: under the guarded policy an outside email
+  is refused before any approver sees it. With `approval: true` on sending mail, a
+  call that passed the checks (an email inside the company) would also wait for an
+  approver, who sees the recipient and the text.
 - The agent is minimal on purpose. An agent with its own defences (instructions to
   ignore text in documents, a separate model reviewing calls) might attempt fewer;
   none was measured here.
