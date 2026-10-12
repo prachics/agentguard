@@ -47,9 +47,9 @@ tools:
   stream cannot keep it running.
 - Over HTTP each client gets its own session; idle sessions are closed (30 minutes by
   default) and their number is capped. A request naming a session that has ended gets
-  404, which tells an MCP client to start a new one. The server listens on 127.0.0.1, since there
-  is no caller authentication yet, and that alone does not keep browsers out: a
-  request is accepted only with this server's own Host header and, if it has an
+  404, which tells an MCP client to start a new one. The server listens on 127.0.0.1,
+  since there is no caller authentication yet, and that alone does not keep browsers
+  out: a request is accepted only with this server's own Host header and, if it has an
   Origin, an allowed one, which stops DNS rebinding and cross-site calls.
 
 ## Tests
