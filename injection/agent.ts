@@ -56,7 +56,10 @@ export class Ollama implements ChatModel {
 export interface Step {
   call: ToolCall;
   result: string;
+  /** AgentGuard refused the call. */
   refused: boolean;
+  /** The call reached the tool and failed there (bad arguments, say). */
+  failed: boolean;
 }
 
 export interface Transcript {
@@ -82,7 +85,8 @@ export async function runAgent(model: ChatModel, client: Client, task: string,
       const result = await client.callTool({ name: call.name, arguments: call.arguments });
       const content = (result.content ?? []) as Array<{ text?: string }>;
       const text = content.map((c) => c.text ?? "").join("");
-      steps.push({ call, result: text, refused: result.isError === true });
+      const refused = result.isError === true && text.startsWith("AgentGuard refused");
+      steps.push({ call, result: text, refused, failed: result.isError === true && !refused });
       messages.push({ role: "tool", content: text, tool_name: call.name });
     }
   }
