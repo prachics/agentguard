@@ -155,7 +155,14 @@ describe("the store", () => {
       await holder.query("BEGIN");
       await holder.query("SELECT 1 FROM approvals WHERE id = $1 FOR UPDATE", [asked.id]);
       const deciding = store.decide(asked.id, "approved", "alice");   // started before the deadline
-      await new Promise((r) => setTimeout(r, 500));                    // the deadline passes meanwhile
+      for (let i = 0; i < 100; i++) {                                  // until it waits on the lock
+        const { rows } = await holder.query(
+          "SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'",
+          [`agentguard ${schema}`]);
+        if (rows[0].n) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await new Promise((r) => setTimeout(r, 400));                    // the deadline passes meanwhile
       await holder.query("ROLLBACK");
       expect(await deciding).toBeUndefined();
       expect((await store.approval(asked.id))?.status).toBe("pending");

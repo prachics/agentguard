@@ -100,7 +100,7 @@ curl -H 'Authorization: Bearer SECRET' 'http://127.0.0.1:3334/admin/audit?limit=
 ```
 
 Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` and `/deny`
-(an optional JSON body `{"note": "…"}`, shown to the agent), `GET /admin/audit?limit=…`.
+(an optional JSON body `{"note": "…"}`, shown to the agent when it denies), `GET /admin/audit?limit=…`.
 
 - A call to a tool whose rule says `approval: true` is checked against its rule, role
   and arguments, and the tool is found upstream; then it waits as a pending approval
@@ -111,7 +111,8 @@ Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` an
   the agent cancels cancels its approval. An approval also carries its deadline: no
   approver can decide one past it, and one a stopped gateway left pending is expired
   once its deadline has passed (at the next start, or when approvals are listed). An
-  approval is decided once: the decision is a conditional update, so a second one gets
+  approval is decided once: the decision locks the approval's row and checks it is
+  still pending (and, for an approver, not past its deadline), so a second one gets
   409, and it reaches the waiting call through Postgres `LISTEN`/`NOTIFY`.
 - The admin API listens on 127.0.0.1 with the MCP endpoint's Host check, refuses any
   request with an Origin, and takes keys from `AGENTGUARD_ADMIN_KEYS`

@@ -94,6 +94,25 @@ describe("approvals", () => {
     expect(files.calls).toHaveLength(1);
   });
 
+  dbIt("keeps the approval with a refusal when an approved write cannot be written down", async () => {
+    const events: Array<{ allow: boolean; reason: string; approval?: string }> = [];
+    let failAllow = true;
+    const audit = async (event: { allow: boolean; reason: string; approval?: string }) => {
+      events.push(event);
+      if (event.allow && failAllow) throw new Error("disk full");
+    };
+    const files = filesServer();
+    const { upstream } = await inMemoryUpstream("files", files.server);
+    const agent = await agentFor(createGateway([upstream], new Policy(RULES), audit, { name: "ci" },
+      { store, timeoutMs: 5_000 }));
+    const call = agent.callTool(WRITE);
+    const decided = await decideWhenAsked("approved", "alice");
+    expect(text(await call)).toContain("could not be written to the audit log");
+    expect(events.map((e) => [e.allow, e.approval])).toEqual([[true, decided!.id], [false, decided!.id]]);
+    expect(files.calls).toEqual([]);
+    failAllow = false;
+  });
+
   dbIt("refuses a denied write with the approver's reason, without calling the tool", async () => {
     const { agent, files, audit } = await agentThroughGateway(RULES, { name: "ci" }, undefined,
       { store, timeoutMs: 5_000 });
