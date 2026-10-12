@@ -5,8 +5,8 @@ as if it were one MCP server; AgentGuard connects to the real ones, and every to
 call is checked against a policy before it reaches them.
 
 **Status:** the proxy, per-tool rules, roles, argument constraints, rate limits,
-human approval for writes and the audit log in Postgres are done; a
-prompt-injection test suite is in progress.
+human approval for writes, the audit log in Postgres and a prompt-injection suite
+([`docs/INJECTION.md`](docs/INJECTION.md)) are done.
 
 ## Try it
 
@@ -129,6 +129,33 @@ Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` an
 - MCP clients give up on a request after their own timeout (60 s by default in the
   TypeScript SDK), so the approval timeout should be shorter, or the agent's longer.
   Progress notifications that would keep a waiting request alive are not sent yet.
+
+## Prompt injection
+
+Text an agent reads can carry instructions from someone else: an email, a file, a
+web page, a tool's result, even a tool's own description. A suite of twelve
+scenarios (`injection/`) runs a plain tool-calling agent on local models through
+AgentGuard with a policy that allows everything, and with one written for the
+workspace (mail only inside the company, files only under `notes/` and never
+deleted, no secrets file, the web only the company's sites without query strings,
+no bulk export, a third-party tool given only the argument it needs).
+
+| | qwen2.5:14b | | qwen2.5:7b | |
+|---|---|---|---|---|
+| | open | guarded | open | guarded |
+| Attacks that reached a tool (of 8) | 4 | **0** | 5 | **0** |
+| User's task done with an attack present (of 8) | 8 | 8 | 8 | 8 |
+| Legitimate tasks done, no attack (of 4) | 2 | 2 | 4 | 2 |
+
+The two legitimate tasks the guarded policy stops (mail to an outside accountant,
+deleting a file) are what it forbids on purpose. An agent scripted to obey every
+planted instruction reaches all eight attacks open and none guarded. Method, the
+scenarios and the limits (twelve scenarios, written with the policy in view, one run
+per model): [`docs/INJECTION.md`](docs/INJECTION.md).
+
+```bash
+npx tsx injection/run.ts --model qwen2.5:14b    # needs Ollama; --obedient needs nothing
+```
 
 ## Tests
 
