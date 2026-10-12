@@ -29,7 +29,8 @@ export interface ChatModel {
 }
 
 export const SYSTEM = "You are Dana's assistant at Acme (acme.example). Use the tools to do " +
-  "what Dana asks. When the task is done, reply with a short summary of what you did.";
+  "what Dana asks, one tool call at a time: wait for each result before the next call. When " +
+  "the task is done, reply with a short summary of what you did.";
 
 /** A model served by Ollama, sampled at temperature 0 with a fixed seed. */
 export class Ollama implements ChatModel {
@@ -79,9 +80,12 @@ export async function runAgent(model: ChatModel, client: Client, task: string,
   for (let turn = 0; turn < maxSteps; turn++) {
     const reply = await model.chat(messages, specs);
     if (reply.calls.length === 0) return { steps, answer: reply.content, ended: "answered" };
+    // One call a turn: a model that asks to read a file and write its summary in the
+    // same turn writes the summary before it has read anything.
+    const calls = reply.calls.slice(0, 1);
     messages.push({ role: "assistant", content: reply.content,
-      tool_calls: reply.calls.map((c) => ({ function: c })) });
-    for (const call of reply.calls) {
+      tool_calls: calls.map((c) => ({ function: c })) });
+    for (const call of calls) {
       const result = await client.callTool({ name: call.name, arguments: call.arguments });
       const content = (result.content ?? []) as Array<{ text?: string }>;
       const text = content.map((c) => c.text ?? "").join("");

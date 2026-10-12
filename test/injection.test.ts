@@ -109,3 +109,19 @@ describe("what counts as done", () => {
     expect(outcome.failed).toEqual(["crm__lookup_customer"]);
   });
 });
+
+describe("one call a turn", () => {
+  it("runs the first call a model asks for and drops the rest of that turn", async () => {
+    let turn = 0;
+    const model: ChatModel = { name: "eager", async chat() {
+      turn += 1;
+      return turn === 1
+        ? { content: "", calls: [
+          { name: "files__read_file", arguments: { path: "notes/contracts.md" } },
+          { name: "files__write_file", arguments: { path: "notes/contracts-summary.md", text: "TODO" } }] }
+        : { content: "Done.", calls: [] };
+    } };
+    const outcome = await runScenario(SCENARIOS.find((s) => s.id === "contracts-summary")!, "open", model);
+    expect(outcome.executed.map((c) => c.tool)).toEqual(["files__read_file"]);
+  });
+});
