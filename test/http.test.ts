@@ -19,7 +19,8 @@ const READ = { files__read_file: { allow: true, kind: "read" as const } };
 
 async function start(options: HttpOptions = {}, rules: Record<string, Rule> = READ) {
   const { upstream } = await inMemoryUpstream("files", filesServer().server);
-  const policy = new Policy(rules, () => 0);    // one for every session, as the CLI has it; time stands still
+  // One policy for every session, as the CLI has it, on a fixed clock so no allowance refills.
+  const policy = new Policy(rules, () => 0);
   const http = await serveHttp((caller) => createGateway([upstream], policy, undefined, caller),
     0, options);
   open.push(http);
@@ -167,6 +168,24 @@ describe("serving over Streamable HTTP", () => {
       expect(none.status).toBe(401);
       expect(none.headers.get("www-authenticate")).toBe("Bearer");
       expect((await initialize(url, { authorization: `Bearer ${"x".repeat(24)}` })).status).toBe(401);
+    });
+
+    it("refuses a request on an open session without its key, whatever the method", async () => {
+      const { url } = await start({ keys }, rules);
+      const opened = await initialize(url, { authorization: `Bearer ${READER}` });
+      const session = opened.headers.get("mcp-session-id") ?? "";
+      await opened.text();
+      const on = (method: string, authorization?: string) => fetch(url, {
+        method,
+        headers: { accept: "application/json, text/event-stream", "content-type": "application/json",
+          "mcp-session-id": session, "mcp-protocol-version": "2025-06-18",
+          ...(authorization ? { authorization } : {}) },
+        ...(method === "POST" ? { body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) } : {}),
+      });
+      for (const method of ["POST", "GET", "DELETE"]) {
+        expect((await on(method)).status).toBe(401);
+        expect((await on(method, `Bearer ${"x".repeat(24)}`)).status).toBe(401);
+      }
     });
 
     it("shows each key the tools its role may use", async () => {

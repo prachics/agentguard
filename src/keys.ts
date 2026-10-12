@@ -54,7 +54,9 @@ export class Keys {
     if (!match) return undefined;
     const digest = sha256(match[1]!);
     let found: Found | undefined;
-    for (const entry of this.entries) {         // every entry, so timing says nothing
+    // Every entry is compared, with no early return on a match, so the time taken
+    // does not depend on which key matched or whether one did.
+    for (const entry of this.entries) {
       if (timingSafeEqual(entry.digest, digest)) found = { caller: entry.caller, key: entry.id };
     }
     return found;

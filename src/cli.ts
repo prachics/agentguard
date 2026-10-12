@@ -48,7 +48,8 @@ const { values } = parseArgs({
 // Over stdio, stdin is read from the start, so the agent closing it is noticed while
 // upstreams are still starting; what it sends meanwhile waits here for the transport.
 const input = new PassThrough();
-if (!values.http) {
+const overHttp = values.http !== undefined;
+if (!overHttp) {
   process.stdin.pipe(input);
   process.stdin.on("end", () => void stop(0));
 }
@@ -59,10 +60,10 @@ async function start(): Promise<void> {
   const policy = new Policy(config.tools);
   let keys: Keys | undefined;
   const port = Number(values.http);
-  if (values.http !== undefined && !(Number.isInteger(port) && port >= 0 && port <= 65535)) {
+  if (overHttp && !(/^\d+$/.test(values.http ?? "") && port <= 65535)) {
     throw new Error(`--http needs a port number, not ${JSON.stringify(values.http)}`);
   }
-  if (values.http) {
+  if (overHttp) {
     if (values.role) throw new Error("--role is for stdio; over HTTP, roles come from AGENTGUARD_KEYS");
     const spec = process.env.AGENTGUARD_KEYS;
     keys = spec ? Keys.parse(spec) : undefined;
@@ -75,7 +76,7 @@ async function start(): Promise<void> {
     if (transport instanceof StdioClientTransport) log({ event: "upstream", name, pid: transport.pid });
   }
   if (stopping) return;
-  if (values.http) {
+  if (overHttp) {
     if (!keys) log({ event: "warning", message: "AGENTGUARD_KEYS is not set: HTTP callers are anonymous" });
     http = await serveHttp((caller) => createGateway(upstreams, policy, log, caller), port, { keys });
     log({ event: "listening", url: `http://127.0.0.1:${http.port}/mcp` });
