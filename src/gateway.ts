@@ -32,8 +32,8 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
     { capabilities: { tools: {} } },
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const tools = await catalog(upstreams);
+  server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
+    const tools = await catalog(upstreams, extra.signal);
     return { tools: tools.filter((t) => policy.decide(t.name).allow) };
   });
 
@@ -87,10 +87,10 @@ interface Target {
 }
 
 /** Every tool the upstreams offer, under its exposed name. */
-async function catalog(upstreams: Upstream[]): Promise<Tool[]> {
+async function catalog(upstreams: Upstream[], signal?: AbortSignal): Promise<Tool[]> {
   const tools: Tool[] = [];
   for (const upstream of upstreams) {
-    for (const tool of await listAll(upstream)) {
+    for (const tool of await listAll(upstream, signal)) {
       tools.push({ ...tool, name: `${upstream.name}${SEPARATOR}${tool.name}` });
     }
   }
@@ -110,13 +110,20 @@ async function resolve(upstreams: Upstream[], name: string,
   return tools.some((t) => t.name === tool) ? { upstream, tool } : undefined;
 }
 
+/** An upstream that keeps handing out cursors would otherwise be listed forever. */
+export const MAX_PAGES = 100;
+
 async function listAll(upstream: Upstream, signal?: AbortSignal): Promise<Tool[]> {
   const tools: Tool[] = [];
+  const seen = new Set<string>();
   let cursor: string | undefined;
   do {
+    if (seen.size >= MAX_PAGES) throw new Error(`more than ${MAX_PAGES} pages of tools`);
     const page = await upstream.client.listTools(cursor ? { cursor } : {}, { signal });
     tools.push(...page.tools);
     cursor = page.nextCursor;
+    if (cursor !== undefined && seen.has(cursor)) throw new Error("a tool list cursor repeated");
+    if (cursor !== undefined) seen.add(cursor);
   } while (cursor);
   return tools;
 }

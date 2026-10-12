@@ -82,11 +82,24 @@ describe("serving over Streamable HTTP", () => {
     expect((await initialize(url, { origin: "https://console.example" })).status).toBe(200);
   });
 
-  it("closes a session left idle", async () => {
+  it("closes a session left idle, and answers its ID with 404 so the client starts again", async () => {
     const { url } = await start({ idleSeconds: 0.1 });
-    const { client } = await agent(url);
+    const init = await initialize(url);
+    const session = init.headers.get("mcp-session-id") ?? "";
+    await init.text();
     await new Promise((r) => setTimeout(r, 400));
-    await expect(client.listTools()).rejects.toThrow();
+    const list = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+        "mcp-session-id": session, "mcp-protocol-version": "2025-06-18" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    expect(list.status).toBe(404);
+    // Initializing again with the dead ID is refused too; without it, it works.
+    expect((await initialize(url, { "mcp-session-id": session })).status).toBe(404);
+    const again = await initialize(url);
+    expect(again.status).toBe(200);
+    expect(again.headers.get("mcp-session-id")).not.toBe(session);
   });
 
   it("stops promptly while a client holds an event stream open", async () => {

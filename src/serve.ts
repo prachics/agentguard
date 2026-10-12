@@ -67,6 +67,9 @@ export async function serveHttp(
       const body = req.method === "POST" ? await readJson(req) : undefined;
       const id = req.headers["mcp-session-id"];
       let session = typeof id === "string" ? sessions.get(id) : undefined;
+      // An unknown session ID is a session that ended or expired: 404 tells the client
+      // to initialize again without it (MCP Streamable HTTP, session management).
+      if (id !== undefined && !session) return reply(res, 404, "session not found");
       if (!session) {
         if (req.method !== "POST" || !isInitializeRequest(body)) {
           return reply(res, 400, "no such session; start with an initialize request");

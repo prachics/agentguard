@@ -5,7 +5,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { type AuditEvent, createGateway } from "../src/gateway.js";
+import { type AuditEvent, createGateway, MAX_PAGES } from "../src/gateway.js";
 import { Policy } from "../src/policy.js";
 import { agentThroughGateway, filesServer, inMemoryUpstream, text } from "./helpers.js";
 
@@ -188,6 +188,33 @@ describe("the gateway", () => {
     controller.abort();
     await expect(call).rejects.toThrow();
     await until(() => cancelled);
+  });
+
+  it("stops listing an upstream whose cursors repeat or never end", async () => {
+    // Each gives up after MAX_PAGES + 5 pages, so a gateway that does not stop fails
+    // the test instead of hanging it.
+    function looping(next: (cursor: number) => string) {
+      const server = new Server({ name: "loop", version: "1.0.0" }, { capabilities: { tools: {} } });
+      let pages = 0;
+      server.setRequestHandler(ListToolsRequestSchema, async (request) => {
+        pages += 1;
+        const nextCursor = pages < MAX_PAGES + 5 ? next(Number(request.params?.cursor ?? 0))
+          : undefined;
+        return { tools: [], nextCursor };
+      });
+      return { server, pages: () => pages };
+    }
+    const rules = { loop__x: { allow: true, kind: "read" as const } };
+    for (const [next, pages, error] of [
+      [() => "1", 2, "a tool list cursor repeated"],
+      [(c: number) => String(c + 1), MAX_PAGES, `more than ${MAX_PAGES} pages of tools`],
+    ] as const) {
+      const upstream = looping(next);
+      const { upstream: up } = await inMemoryUpstream("loop", upstream.server);
+      const agent = await agentFor(createGateway([up], new Policy(rules)));
+      await expect(agent.listTools()).rejects.toThrow(error);
+      expect(upstream.pages()).toBe(pages);
+    }
   });
 
   it("forwards an allowed write", async () => {

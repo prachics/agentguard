@@ -3,6 +3,7 @@
  * The agentguard command; usage is in the README. stdout carries the stdio
  * protocol, so the gateway's own log goes to stderr as JSON lines.
  */
+import { PassThrough } from "node:stream";
 import { parseArgs } from "node:util";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -39,6 +40,14 @@ const { values } = parseArgs({
   options: { config: { type: "string", default: "agentguard.yaml" }, http: { type: "string" } },
 });
 
+// Over stdio, stdin is read from the start, so the agent closing it is noticed while
+// upstreams are still starting; what it sends meanwhile waits here for the transport.
+const input = new PassThrough();
+if (!values.http) {
+  process.stdin.pipe(input);
+  process.stdin.on("end", () => void stop(0));
+}
+
 async function start(): Promise<void> {
   const config = loadConfig(values.config);
   for (const [name, server] of Object.entries(config.servers)) {
@@ -55,8 +64,7 @@ async function start(): Promise<void> {
     http = await serveHttp(makeGateway, Number(values.http));
     log({ event: "listening", url: `http://127.0.0.1:${http.port}/mcp` });
   } else {
-    stdio = new StdioServerTransport();
-    process.stdin.on("end", () => void stop(0));
+    stdio = new StdioServerTransport(input, process.stdout);
     await makeGateway().connect(stdio);
   }
 }

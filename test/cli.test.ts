@@ -153,6 +153,15 @@ describe("the command line", () => {
     expect(alive(pid)).toBe(false);
   }, 30_000);
 
+  it("stops, upstreams still starting included, when the agent closes stdin early", async () => {
+    const { child, events, exited } = gateway("test/fixtures/silent.yaml");
+    await until(() => events.some((e) => e.event === "unready upstream"));
+    const pid = pidOf(events, "unready upstream");
+    child.stdin?.end();
+    expect(await within(exited, 10_000)).toBe(0);
+    expect(alive(pid)).toBe(false);
+  }, 30_000);
+
   it("stops an upstream that is still starting when a signal arrives", async () => {
     const { child, events, exited } = gateway("test/fixtures/silent.yaml");
     await until(() => events.some((e) => e.event === "unready upstream"));
