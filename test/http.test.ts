@@ -19,7 +19,7 @@ const READ = { files__read_file: { allow: true, kind: "read" as const } };
 
 async function start(options: HttpOptions = {}, rules: Record<string, Rule> = READ) {
   const { upstream } = await inMemoryUpstream("files", filesServer().server);
-  const policy = new Policy(rules);             // one for every session, as the CLI has it
+  const policy = new Policy(rules, () => 0);    // one for every session, as the CLI has it; time stands still
   const http = await serveHttp((caller) => createGateway([upstream], policy, undefined, caller),
     0, options);
   open.push(http);
@@ -202,6 +202,16 @@ describe("serving over Streamable HTTP", () => {
       // A new session per call: reconnecting does not reset the allowance.
       expect([await read(WRITER), await read(WRITER), await read(WRITER)]).toEqual([false, false, true]);
       expect(await read(READER)).toBe(false);
+    });
+
+    it("shares a caller's allowance between sessions calling at the same time", async () => {
+      const limited: Record<string, Rule> = {
+        files__read_file: { allow: true, kind: "read", rate: { per_minute: 60, burst: 2 } } };
+      const { url } = await start({ keys }, limited);
+      const sessions = await Promise.all([agent(url, WRITER), agent(url, WRITER), agent(url, WRITER)]);
+      const results = await Promise.all(sessions.map(({ client }) =>
+        client.callTool({ name: "files__read_file", arguments: { path: "a" } })));
+      expect(results.filter((r) => r.isError).length).toBe(1);
     });
   });
 });

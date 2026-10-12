@@ -38,6 +38,8 @@ tools:
       "servers: {}\ntools:\n  f__x: {allow: true, kind: read, args: {properties: {p: {patern: x}}}}"],
     ["a rate of zero", "servers: {}\ntools:\n  f__x: {allow: true, kind: read, rate: {per_minute: 0}}"],
     ["an empty list of roles", "servers: {}\ntools:\n  f__x: {allow: true, kind: read, roles: []}"],
+    ["an asynchronous argument schema",
+      "servers: {}\ntools:\n  f__x: {allow: true, kind: read, args: {$async: true, properties: {p: {const: a}}}}"],
   ])("refuses %s", (_what, yaml) => {
     expect(() => parseConfig(yaml)).toThrow(/invalid configuration/);
   });

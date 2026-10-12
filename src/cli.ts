@@ -54,10 +54,14 @@ if (!values.http) {
 }
 
 async function start(): Promise<void> {
-  // Everything that can be wrong with the settings is found before any upstream starts.
+  // The configuration, keys, port and flags are checked before any upstream starts.
   const config = loadConfig(values.config);
   const policy = new Policy(config.tools);
   let keys: Keys | undefined;
+  const port = Number(values.http);
+  if (values.http !== undefined && !(Number.isInteger(port) && port >= 0 && port <= 65535)) {
+    throw new Error(`--http needs a port number, not ${JSON.stringify(values.http)}`);
+  }
   if (values.http) {
     if (values.role) throw new Error("--role is for stdio; over HTTP, roles come from AGENTGUARD_KEYS");
     const spec = process.env.AGENTGUARD_KEYS;
@@ -73,8 +77,7 @@ async function start(): Promise<void> {
   if (stopping) return;
   if (values.http) {
     if (!keys) log({ event: "warning", message: "AGENTGUARD_KEYS is not set: HTTP callers are anonymous" });
-    http = await serveHttp((caller) => createGateway(upstreams, policy, log, caller), Number(values.http),
-      { keys });
+    http = await serveHttp((caller) => createGateway(upstreams, policy, log, caller), port, { keys });
     log({ event: "listening", url: `http://127.0.0.1:${http.port}/mcp` });
   } else {
     stdio = new StdioServerTransport(input, process.stdout);

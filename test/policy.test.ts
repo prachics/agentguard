@@ -71,4 +71,10 @@ describe("the policy", () => {
     now = 3600;                                                          // an hour idle
     expect([take("a"), take("a"), take("a"), take("a")]).toEqual([true, true, true, false]);
   });
+
+  it("refuses an asynchronous argument schema, whose result would read as a pass", () => {
+    const rules: Record<string, Rule> = {
+      f__x: { allow: true, kind: "write", args: { $async: true, properties: { p: { const: "allowed" } } } } };
+    expect(() => new Policy(rules)).toThrow("asynchronous schemas ($async) are not supported");
+  });
 });

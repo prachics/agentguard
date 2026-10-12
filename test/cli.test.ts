@@ -121,6 +121,13 @@ describe("the command line", () => {
     expect(stderr).not.toContain("unready upstream");                // never started
   }, 30_000);
 
+  it("refuses a port that is not a number before starting any upstream", async () => {
+    const { events, exited } = gateway("test/fixtures/silent.yaml", "--http", "eighty");
+    expect(await within(exited, 10_000)).toBe(1);
+    expect(String(events.find((e) => e.event === "failed")?.error)).toContain("--http needs a port number");
+    expect(events.some((e) => e.event === "unready upstream")).toBe(false);
+  }, 30_000);
+
   it("refuses --role over HTTP, where keys carry roles", async () => {
     const { events, exited } = gateway("test/fixtures/roles.yaml", "--http", "0", "--role", "reader");
     expect(await within(exited, 10_000)).toBe(1);

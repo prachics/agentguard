@@ -24,7 +24,12 @@ export interface Caller {
  * otherwise refuse the same `$id` when the schema is compiled again.
  */
 export function compileArgs(schema: Record<string, unknown>): ValidateFunction {
-  return new Ajv({ strict: true, allErrors: false }).compile({ type: "object", ...schema });
+  const validate = new Ajv({ strict: true, allErrors: false }).compile({ type: "object", ...schema });
+  // An asynchronous schema's validator returns a promise, which would read as a pass.
+  if ((validate as { $async?: boolean }).$async) {
+    throw new Error("asynchronous schemas ($async) are not supported");
+  }
+  return validate;
 }
 
 export class Policy {

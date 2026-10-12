@@ -55,11 +55,12 @@ tools:
 - Callers: over HTTP, `AGENTGUARD_KEYS` holds comma-separated `secret:name:role`
   entries; every request needs `Authorization: Bearer <secret>`, a session stays with
   the key that opened it, and the name is what the audit log and rate limits use.
-  Secrets are kept only as SHA-256 digests and compared in constant time. Over stdio,
+  The gateway keeps only the secrets' SHA-256 digests (the plaintext stays in its
+  environment) and compares them in constant time. Over stdio,
   `--role` sets the agent's role. Without keys, HTTP callers are anonymous, with no
   role.
 - A tool without a rule is denied. A denied call gets a tool error saying AgentGuard
-  refused it and why, and the upstream is never contacted. Before an allowed call is
+  refused it and why, and the upstream tool is never called. Before an allowed call is
   forwarded, the server it names is asked for its tools (on every call, not from a
   cache), so a rule that outlived its tool, or a tool removed since the agent listed
   it, never reaches the upstream. If that server cannot list its tools, the call is
