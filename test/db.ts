@@ -21,15 +21,16 @@ export async function databaseAvailable(): Promise<boolean> {
 
 /** A fresh schema each time, dropped by `drop`: the audit table refuses DELETE and
  * TRUNCATE, so tests do not share one. */
-export async function freshStore(): Promise<{ store: Store; schema: string; drop: () => Promise<void> }> {
+export async function freshStore(relistenAfterMs?: number):
+  Promise<{ store: Store; schema: string; drop: () => Promise<void> }> {
   const schema = `test_${Math.random().toString(36).slice(2, 10)}`;
-  const store = Store.connect(DATABASE_URL, schema);
+  const store = Store.connect(DATABASE_URL, schema, undefined, relistenAfterMs);
   await store.open();
   return {
     store,
     schema,
     drop: async () => {
-      await store.close();
+      await store.close().catch(() => {});      // a test may have closed it already
       const admin = new pg.Client({ connectionString: DATABASE_URL });
       await admin.connect();
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);

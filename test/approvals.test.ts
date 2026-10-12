@@ -157,6 +157,31 @@ describe("writing decisions down", () => {
     expect(files.calls).toEqual(["read_file a"]);
   });
 
+  it("does not forward a call cancelled while its allow was written, and gives back its allowance",
+    async () => {
+      const { pending, audit } = sink();
+      const files = filesServer();
+      const { upstream } = await inMemoryUpstream("files", files.server);
+      const once: Record<string, Rule> = {
+        files__read_file: { allow: true, kind: "read", rate: { per_minute: 1 } } };
+      const agent = await agentFor(createGateway([upstream], new Policy(once, () => 0), audit));
+      const controller = new AbortController();
+      const first = agent.callTool({ name: "files__read_file", arguments: { path: "a" } }, undefined,
+        { signal: controller.signal });
+      await settled(pending, 1);
+      controller.abort();
+      await expect(first).rejects.toThrow();
+      pending[0]!.settle(true);
+      await settled(pending, 2);                           // the cancellation, written down
+      expect(pending[1]!.allow).toBe(false);
+      pending[1]!.settle(true);
+      const second = agent.callTool({ name: "files__read_file", arguments: { path: "a" } });
+      await settled(pending, 3);
+      pending[2]!.settle(true);
+      expect(text(await second)).toBe("contents of a");   // the allowance was given back
+      expect(files.calls).toEqual(["read_file a"]);
+    });
+
   it("still refuses a denied call when its refusal cannot be written", async () => {
     const { pending, audit } = sink();
     const { upstream } = await inMemoryUpstream("files", filesServer().server);

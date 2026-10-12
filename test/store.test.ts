@@ -92,24 +92,58 @@ describe("the store", () => {
     expect((await store.approval(asked.id))?.status).toBe("expired");
   });
 
-  dbIt("listens again after losing its connection, and still wakes the waiting call", async () => {
-    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
-    const waiting = store.waitForDecision(asked.id, 10_000);
+  /** End every connection of the store with this schema, the listener included. */
+  async function cutConnections(where = "") {
     const admin = new pg.Client({ connectionString: DATABASE_URL });
     await admin.connect();
     try {
-      // Every connection of this store: the listener, and idle ones in the pool.
       const { rowCount } = await admin.query(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 ${where}`,
         [`agentguard ${schema}`]);
-      expect(rowCount).toBeGreaterThan(0);
+      return rowCount ?? 0;
     } finally {
       await admin.end();
     }
-    await new Promise((r) => setTimeout(r, 300));
+  }
+
+  dbIt("wakes a call whose decision was announced while it had no listener", async () => {
+    await drop();
+    ({ store, schema, drop } = await freshStore(800));    // slow to listen again
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
+    const waiting = store.waitForDecision(asked.id, 10_000);
+    expect(await cutConnections()).toBeGreaterThan(0);
+    await new Promise((r) => setTimeout(r, 100));
+    await store.decide(asked.id, "approved", "alice");  // nobody is listening for this one
     const started = Date.now();
-    await store.decide(asked.id, "approved", "alice");
     expect((await waiting).status).toBe("approved");
-    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(Date.now() - started).toBeLessThan(3_000);   // woken by the reconnect, not the timeout
   });
+
+  dbIt("survives a connection lost in the middle of a decision", async () => {
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
+    const holder = new pg.Client({ connectionString: DATABASE_URL, options: `-c search_path=${schema}` });
+    await holder.connect();
+    await holder.query("BEGIN");
+    await holder.query("SELECT 1 FROM approvals WHERE id = $1 FOR UPDATE", [asked.id]);
+    // Waits on the row lock; its outcome is caught at once, before the connection is cut.
+    const deciding = store.decide(asked.id, "approved", "alice").then(() => "decided", (e: Error) => e);
+    for (let i = 0; i < 100; i++) {
+      if (await cutConnections("AND wait_event_type = 'Lock'")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(await deciding).toBeInstanceOf(Error);
+    await holder.query("ROLLBACK");
+    await holder.end();
+    expect(await store.decide(asked.id, "approved", "alice")).toMatchObject({ status: "approved" });
+  });
+
+  dbIt("closes while a lost listener is being replaced", async () => {
+    await drop();
+    ({ store, schema, drop } = await freshStore(0));
+    await cutConnections();
+    const closing = store.close();
+    await expect(Promise.race([closing.then(() => "closed"),
+      new Promise((r) => setTimeout(() => r("still waiting"), 5_000))])).resolves.toBe("closed");
+  });
+
 });

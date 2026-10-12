@@ -2,7 +2,9 @@
  * Postgres: the approvals that write calls wait on, and the audit log.
  *
  * The audit log is append-only: triggers refuse UPDATE, DELETE and TRUNCATE on it,
- * so a decision, once written, stays as written. An approval is pending until it is
+ * so a decision, once written, stays as written. That holds against the gateway
+ * and anything using its connection; the owner of the tables can drop the
+ * triggers, which a separate, insert-only role for the gateway would prevent. An approval is pending until it is
  * decided exactly once (approved or denied by a named approver, or expired, or
  * cancelled by the agent); the decision is made with a conditional UPDATE, so two
  * decisions cannot both land, and announced with NOTIFY to the call waiting on it.
@@ -80,18 +82,26 @@ export class Store {
   private closed = false;
   private readonly waiters = new Map<string, Set<() => void>>();
 
-  /** `schema`, for tests: every table lives in it, created if missing. */
+  /**
+   * `schema`, for tests: every table lives in it, created if missing.
+   * `relistenAfterMs`: how long to wait before replacing a lost listening connection.
+   */
   constructor(private readonly pool: pg.Pool, private readonly schema?: string,
-    private readonly log: (event: object) => void = () => {}) {
-    // An idle connection the server closed: the pool drops it and opens another
-    // when one is needed. Unhandled, the error would end the process.
-    pool.on("error", (error) => log({ event: "database", error: error.message }));
+    private readonly log: (event: object) => void = () => {}, private readonly relistenAfterMs = 100) {
+    // A connection the server closed: the pool drops it and opens another when one
+    // is needed. Every connection gets its own handler too, since a lost one in use
+    // reports the loss after its query has already failed, when nothing else is
+    // listening; unhandled, that error would end the process.
+    const lost = (error: Error) => log({ event: "database", error: error.message });
+    pool.on("error", lost);
+    pool.on("connect", (client) => client.on("error", lost));
   }
 
-  static connect(url: string, schema?: string, log?: (event: object) => void): Store {
+  static connect(url: string, schema?: string, log?: (event: object) => void,
+    relistenAfterMs?: number): Store {
     const options = schema ? `-c search_path=${schema}` : undefined;
     return new Store(new pg.Pool({ connectionString: url, max: 5, options,
-      application_name: schema ? `agentguard ${schema}` : "agentguard" }), schema, log);
+      application_name: schema ? `agentguard ${schema}` : "agentguard" }), schema, log, relistenAfterMs);
   }
 
   /** Create what is missing, expire what was left waiting, and listen for decisions. */
@@ -116,6 +126,10 @@ export class Store {
    */
   private async listen(): Promise<void> {
     const listener = await this.pool.connect();
+    if (this.closed) {                       // closed while this was connecting
+      listener.release();
+      return;
+    }
     listener.on("notification", (message) => {
       for (const wake of this.waiters.get(message.payload ?? "") ?? []) wake();
     });
@@ -126,17 +140,24 @@ export class Store {
       void this.relisten();
     });
     await listener.query(`LISTEN ${CHANNEL}`);
+    if (this.closed) {                       // closed while LISTEN was on its way
+      listener.release();
+      return;
+    }
     this.listener = listener;
   }
 
   private async relisten(): Promise<void> {
+    let wait = this.relistenAfterMs;
     while (!this.closed && !this.listener) {
+      await new Promise((r) => setTimeout(r, wait));
+      wait = 1000;
       try {
         await this.listen();
-        for (const set of this.waiters.values()) for (const wake of set) wake();
       } catch {
-        await new Promise((r) => setTimeout(r, 1000));
+        continue;
       }
+      for (const set of this.waiters.values()) for (const wake of set) wake();
     }
   }
 
@@ -192,24 +213,20 @@ export class Store {
    */
   async decide(id: string, status: Exclude<Status, "pending">, by: string | null,
     note?: string): Promise<Approval | undefined> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      // An approver may not decide what has run out of time; expiring and cancelling may.
-      const { rows } = await client.query(
-        `UPDATE approvals SET status = $2, decided_by = $3, decided_at = now(), note = $4
+    // One statement: the update and the notification commit together, and a lost
+    // connection is the pool's to clean up, not a transaction left open here. An
+    // approver may not decide what has run out of time; expiring and cancelling may.
+    const { rows } = await this.pool.query(
+      `WITH decided AS (
+         UPDATE approvals SET status = $2, decided_by = $3, decided_at = now(), note = $4
          WHERE id = $1 AND status = 'pending'
-           AND (expires_at > now() OR $2 IN ('expired', 'cancelled')) RETURNING *`,
-        [id, status, by, note ?? null]);
-      if (rows.length) await client.query("SELECT pg_notify($1, $2)", [CHANNEL, id]);
-      await client.query("COMMIT");          // the notification goes out with the commit
-      return rows[0];
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
+           AND (expires_at > now() OR $2 IN ('expired', 'cancelled'))
+         RETURNING *)
+       SELECT decided.*, pg_notify($5, decided.id::text) AS notified FROM decided`,
+      [id, status, by, note ?? null, CHANNEL]);
+    if (!rows.length) return undefined;
+    const { notified: _, ...approval } = rows[0];
+    return approval as Approval;
   }
 
   /**

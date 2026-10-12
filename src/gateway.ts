@@ -109,6 +109,10 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       policy.refund(name, caller);           // not forwarded, so not counted
       return refusal(name, `the decision could not be written to the audit log: ${message(error)}`);
     }
+    if (extra.signal.aborted) {              // cancelled while the allow was being written
+      policy.refund(name, caller);
+      return refuse("cancelled by the agent before it was forwarded", approval);
+    }
     // Passing the signal on tells the upstream when the agent cancels a running call.
     const result = await target.upstream.client.callTool(
       { name: target.tool, arguments: request.params.arguments },
