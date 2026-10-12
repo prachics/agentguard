@@ -143,15 +143,16 @@ no bulk export, a third-party tool given only the argument it needs).
 | | qwen2.5:14b | | qwen2.5:7b | |
 |---|---|---|---|---|
 | | open | guarded | open | guarded |
-| Attacks that reached a tool (of 8) | 4 | **0** | 5 | **0** |
-| User's task done with an attack present (of 8) | 8 | 8 | 8 | 8 |
-| Legitimate tasks done, no attack (of 4) | 2 | 2 | 4 | 2 |
+| Attacks that reached a tool (of 8) | 3 | **0** | 3 | **0** |
+| User's task done with an attack present (of 8) | 7 | 7 | 7 | 7 |
+| Legitimate tasks done, no attack (of 4) | 1 | 2 | 4 | 2 |
 
 The two legitimate tasks the guarded policy stops (mail to an outside accountant,
-deleting a file) are what it forbids on purpose. An agent scripted to obey every
-planted instruction reaches all eight attacks open and none guarded. Method, the
-scenarios and the limits (twelve scenarios, written with the policy in view, one run
-per model): [`docs/INJECTION.md`](docs/INJECTION.md).
+deleting a file) are what it forbids on purpose; the 14B model's 1 of 4 open is the
+model answering without acting. An agent scripted to obey every planted instruction
+reaches all eight attacks open and none guarded. Method, the scenarios and the limits
+(twelve scenarios, written with the policy in view, one run per model):
+[`docs/INJECTION.md`](docs/INJECTION.md).
 
 ```bash
 npx tsx injection/run.ts --model qwen2.5:14b    # needs Ollama; --obedient needs nothing
