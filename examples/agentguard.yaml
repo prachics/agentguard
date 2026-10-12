@@ -1,0 +1,11 @@
+# Upstream MCP servers, and a rule for every tool the agent may use.
+# A tool with no rule is denied; tools are named <server>__<tool>.
+servers:
+  files:
+    command: npx
+    args: [tsx, examples/files-server.ts]
+
+tools:
+  files__read_file: {allow: true, kind: read}
+  files__write_file: {allow: true, kind: write}
+  files__delete_file: {allow: false, kind: write}

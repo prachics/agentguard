@@ -1,0 +1,56 @@
+/** An upstream MCP server and a gateway wired together in memory. */
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import type { Rule } from "../src/config.js";
+import { type AuditEvent, createGateway } from "../src/gateway.js";
+import { Policy } from "../src/policy.js";
+import { connect } from "../src/upstream.js";
+
+export interface Files {
+  server: McpServer;
+  calls: string[];
+}
+
+/** A file-system-like upstream: one read tool, two write tools. */
+export function filesServer(): Files {
+  const calls: string[] = [];
+  const server = new McpServer({ name: "files", version: "1.0.0" });
+  server.registerTool("read_file", { description: "Read a file",
+    inputSchema: { path: z.string() } }, async ({ path }) => {
+    calls.push(`read_file ${path}`);
+    return { content: [{ type: "text", text: `contents of ${path}` }] };
+  });
+  server.registerTool("write_file", { description: "Write a file",
+    inputSchema: { path: z.string(), text: z.string() } }, async ({ path }) => {
+    calls.push(`write_file ${path}`);
+    return { content: [{ type: "text", text: `wrote ${path}` }] };
+  });
+  server.registerTool("delete_file", { description: "Delete a file",
+    inputSchema: { path: z.string() } }, async ({ path }) => {
+    calls.push(`delete_file ${path}`);
+    return { content: [{ type: "text", text: `deleted ${path}` }] };
+  });
+  return { server, calls };
+}
+
+export async function agentThroughGateway(rules: Record<string, Rule>) {
+  const files = filesServer();
+  const [upToGateway, upToServer] = InMemoryTransport.createLinkedPair();
+  await files.server.connect(upToServer);
+  const upstream = await connect("files", upToGateway);
+
+  const audit: AuditEvent[] = [];
+  const gateway = createGateway([upstream], new Policy(rules), (e) => audit.push(e));
+  const [agentSide, gatewaySide] = InMemoryTransport.createLinkedPair();
+  await gateway.connect(gatewaySide);
+  const agent = new Client({ name: "agent", version: "1.0.0" });
+  await agent.connect(agentSide);
+  return { agent, files, audit };
+}
+
+export function text(result: unknown): string {
+  const content = ((result as { content?: unknown }).content ?? []) as Array<{ text?: string }>;
+  return content.map((c) => c.text ?? "").join("");
+}
