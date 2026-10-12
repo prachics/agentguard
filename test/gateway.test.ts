@@ -277,6 +277,45 @@ describe("the gateway", () => {
       expect(audit).toMatchObject([{ caller: "ci", allow: false }]);
     });
 
+    it("does not count a call whose tool list failed, or that the agent cancelled", async () => {
+      let failListing = true;
+      let open = () => {};
+      let gate: Promise<void> | undefined = new Promise<void>((r) => { open = r; });
+      let listed = false;
+      const server = new Server({ name: "files", version: "1.0.0" }, { capabilities: { tools: {} } });
+      server.setRequestHandler(ListToolsRequestSchema, async () => {
+        if (failListing) {
+          failListing = false;
+          throw new Error("listing is down");
+        }
+        listed = true;
+        await gate;
+        return { tools: [{ name: "write_file", inputSchema: { type: "object" as const } }] };
+      });
+      const calls: string[] = [];
+      server.setRequestHandler(CallToolRequestSchema, async (request) => {
+        calls.push(request.params.name);
+        return { content: [] };
+      });
+      const { upstream } = await inMemoryUpstream("files", server);
+      const once = { files__write_file: { allow: true, kind: "write" as const, rate: { per_minute: 1 } } };
+      const agent = await agentFor(createGateway([upstream], new Policy(once, () => 0), undefined, writer));
+      const call = (signal?: AbortSignal) => agent.callTool({ name: "files__write_file", arguments: {} },
+        undefined, signal ? { signal } : undefined);
+
+      expect(text(await call())).toContain("could not list the upstream's tools");    // not counted
+      const controller = new AbortController();
+      const cancelled = call(controller.signal);                                     // not counted
+      await until(() => listed);
+      controller.abort();
+      await expect(cancelled).rejects.toThrow();
+      gate = undefined;                                                              // list at once now
+      open();
+      expect((await call()).isError ?? false).toBe(false);                           // the one allowed
+      expect(text(await call())).toContain("reached the limit of 1 calls a minute");
+      expect(calls).toEqual(["write_file"]);
+    });
+
     it("stops a caller at the tool's rate limit, counting only calls it forwards", async () => {
       const { agent, files, audit } = await agentThroughGateway(rules, writer, () => 0);
       const call = (path: string) => agent.callTool({ name: "files__write_file", arguments: { path, text: "x" } });

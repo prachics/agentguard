@@ -19,7 +19,8 @@ const READ = { files__read_file: { allow: true, kind: "read" as const } };
 
 async function start(options: HttpOptions = {}, rules: Record<string, Rule> = READ) {
   const { upstream } = await inMemoryUpstream("files", filesServer().server);
-  const http = await serveHttp((caller) => createGateway([upstream], new Policy(rules), undefined, caller),
+  const policy = new Policy(rules);             // one for every session, as the CLI has it
+  const http = await serveHttp((caller) => createGateway([upstream], policy, undefined, caller),
     0, options);
   open.push(http);
   return { url: `http://127.0.0.1:${http.port}/mcp`, port: http.port, http };
@@ -176,18 +177,31 @@ describe("serving over Streamable HTTP", () => {
       expect(await names(READER)).toEqual(["files__read_file"]);
     });
 
-    it("keeps a session to the key that opened it", async () => {
-      const { url } = await start({ keys }, rules);
+    it("keeps a session to the key that opened it, even from a key with its name and role", async () => {
+      const ROTATED = "n".repeat(24);           // a second secret for the reader, as in a rotation
+      const { url } = await start({ keys: Keys.parse(`${READER}:dashboard:reader,${ROTATED}:dashboard:reader`) },
+        rules);
       const opened = await initialize(url, { authorization: `Bearer ${READER}` });
       const session = opened.headers.get("mcp-session-id") ?? "";
       await opened.text();
       const borrowed = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
-          authorization: `Bearer ${WRITER}`, "mcp-session-id": session, "mcp-protocol-version": "2025-06-18" },
+          authorization: `Bearer ${ROTATED}`, "mcp-session-id": session, "mcp-protocol-version": "2025-06-18" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
       });
       expect(borrowed.status).toBe(403);
+    });
+
+    it("counts a caller's calls across its sessions, and each caller's apart", async () => {
+      const limited: Record<string, Rule> = {
+        files__read_file: { allow: true, kind: "read", rate: { per_minute: 60, burst: 2 } } };
+      const { url } = await start({ keys }, limited);
+      const read = async (key: string) => (await (await agent(url, key)).client.callTool(
+        { name: "files__read_file", arguments: { path: "a" } })).isError ?? false;
+      // A new session per call: reconnecting does not reset the allowance.
+      expect([await read(WRITER), await read(WRITER), await read(WRITER)]).toEqual([false, false, true]);
+      expect(await read(READER)).toBe(false);
     });
   });
 });

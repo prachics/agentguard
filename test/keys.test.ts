@@ -7,8 +7,8 @@ const B = "b".repeat(20);
 describe("API keys", () => {
   it("finds the caller a bearer token names", () => {
     const keys = Keys.parse(` ${A}:ci:writer , ${B}:dashboard:reader `);
-    expect(keys.find(`Bearer ${A}`)).toEqual({ name: "ci", role: "writer" });
-    expect(keys.find(`bearer ${B}`)).toEqual({ name: "dashboard", role: "reader" });
+    expect(keys.find(`Bearer ${A}`)).toEqual({ caller: { name: "ci", role: "writer" }, key: "key 1" });
+    expect(keys.find(`bearer ${B}`)).toEqual({ caller: { name: "dashboard", role: "reader" }, key: "key 2" });
     expect(keys.find(`Bearer ${"c".repeat(16)}`)).toBeUndefined();
     expect(keys.find(A)).toBeUndefined();
     expect(keys.find(undefined)).toBeUndefined();

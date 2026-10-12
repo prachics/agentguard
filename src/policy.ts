@@ -17,13 +17,14 @@ export interface Caller {
   role?: string;
 }
 
-// Strict: a misspelt keyword in a rule's schema ("patern") is a configuration
-// error, not a constraint that silently never applies.
-const ajv = new Ajv({ strict: true, allErrors: false });
-
-/** A rule's argument schema; arguments are always an object, so it need not say so. */
+/**
+ * A rule's argument schema; arguments are always an object, so it need not say so.
+ * Strict: a misspelt keyword ("patern") is a configuration error, not a constraint
+ * that silently never applies. Each schema gets its own Ajv, whose registry would
+ * otherwise refuse the same `$id` when the schema is compiled again.
+ */
 export function compileArgs(schema: Record<string, unknown>): ValidateFunction {
-  return ajv.compile({ type: "object", ...schema });
+  return new Ajv({ strict: true, allErrors: false }).compile({ type: "object", ...schema });
 }
 
 export class Policy {

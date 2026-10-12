@@ -57,4 +57,18 @@ describe("the policy", () => {
     for (let i = 0; i < 5; i++) policy.decide("files__write_file", { path: "notes/a", text: "x" }, writer);
     expect(policy.admit("files__write_file", writer).allow).toBe(true);
   });
+
+  it("keeps each tool's allowance apart, starts full at the minute's calls, and refills no further", () => {
+    let now = 0;
+    const rules: Record<string, Rule> = {
+      a: { allow: true, kind: "read", rate: { per_minute: 3 } },        // burst defaults to 3
+      b: { allow: true, kind: "read", rate: { per_minute: 60, burst: 1 } },
+    };
+    const policy = new Policy(rules, () => now);
+    const take = (tool: string) => policy.admit(tool, writer).allow;
+    expect([take("a"), take("a"), take("a"), take("a")]).toEqual([true, true, true, false]);
+    expect(take("b")).toBe(true);                                        // a's limit is a's
+    now = 3600;                                                          // an hour idle
+    expect([take("a"), take("a"), take("a"), take("a")]).toEqual([true, true, true, false]);
+  });
 });

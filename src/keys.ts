@@ -12,6 +12,14 @@ const MIN_SECRET = 16;
 interface Entry {
   digest: Buffer;
   caller: Caller;
+  id: string;
+}
+
+/** The caller a key names, and which key it was: two keys may share a name and role
+ * (during a rotation, say), but a session belongs to one key. */
+export interface Found {
+  caller: Caller;
+  key: string;
 }
 
 export class Keys {
@@ -34,20 +42,20 @@ export class Keys {
       if (entries.some((e) => timingSafeEqual(e.digest, digest))) {
         throw new Error(`AGENTGUARD_KEYS entry ${i + 1} repeats an earlier secret`);
       }
-      entries.push({ digest, caller: { name, role } });
+      entries.push({ digest, caller: { name, role }, id: `key ${i + 1}` });
     });
     if (!entries.length) throw new Error("AGENTGUARD_KEYS has no entries");
     return new Keys(entries);
   }
 
-  /** The caller an `Authorization: Bearer <secret>` header names, if any. */
-  find(authorization: string | undefined): Caller | undefined {
+  /** The key an `Authorization: Bearer <secret>` header presents, if any. */
+  find(authorization: string | undefined): Found | undefined {
     const match = /^Bearer (\S+)$/i.exec(authorization ?? "");
     if (!match) return undefined;
     const digest = sha256(match[1]!);
-    let found: Caller | undefined;
+    let found: Found | undefined;
     for (const entry of this.entries) {         // every entry, so timing says nothing
-      if (timingSafeEqual(entry.digest, digest)) found = entry.caller;
+      if (timingSafeEqual(entry.digest, digest)) found = { caller: entry.caller, key: entry.id };
     }
     return found;
   }

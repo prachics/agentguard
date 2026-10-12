@@ -54,7 +54,15 @@ if (!values.http) {
 }
 
 async function start(): Promise<void> {
+  // Everything that can be wrong with the settings is found before any upstream starts.
   const config = loadConfig(values.config);
+  const policy = new Policy(config.tools);
+  let keys: Keys | undefined;
+  if (values.http) {
+    if (values.role) throw new Error("--role is for stdio; over HTTP, roles come from AGENTGUARD_KEYS");
+    const spec = process.env.AGENTGUARD_KEYS;
+    keys = spec ? Keys.parse(spec) : undefined;
+  }
   for (const [name, server] of Object.entries(config.servers)) {
     if (stopping) return;   // shutting down: start nothing more
     const transport = transportFor(server);
@@ -63,11 +71,7 @@ async function start(): Promise<void> {
     if (transport instanceof StdioClientTransport) log({ event: "upstream", name, pid: transport.pid });
   }
   if (stopping) return;
-  const policy = new Policy(config.tools);
   if (values.http) {
-    if (values.role) throw new Error("--role is for stdio; over HTTP, roles come from AGENTGUARD_KEYS");
-    const spec = process.env.AGENTGUARD_KEYS;
-    const keys = spec ? Keys.parse(spec) : undefined;
     if (!keys) log({ event: "warning", message: "AGENTGUARD_KEYS is not set: HTTP callers are anonymous" });
     http = await serveHttp((caller) => createGateway(upstreams, policy, log, caller), Number(values.http),
       { keys });

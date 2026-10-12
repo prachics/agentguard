@@ -48,7 +48,7 @@ export interface HttpGateway {
 
 interface Session {
   transport: StreamableHTTPServerTransport;
-  caller: Caller;
+  key: string;
   lastSeen: number;
 }
 
@@ -72,10 +72,11 @@ export async function serveHttp(
         return;
       }
       let caller = ANONYMOUS;
+      let key = "anonymous";
       if (options.keys) {
         const found = options.keys.find(req.headers.authorization);
         if (!found) return reply(res, 401, "missing or unknown API key", { "www-authenticate": "Bearer" });
-        caller = found;
+        ({ caller, key } = found);
       }
       const body = req.method === "POST" ? await readJson(req) : undefined;
       const id = req.headers["mcp-session-id"];
@@ -83,10 +84,9 @@ export async function serveHttp(
       // An unknown session ID is a session that ended or expired: 404 tells the client
       // to initialize again without it (MCP Streamable HTTP, session management).
       if (id !== undefined && !session) return reply(res, 404, "session not found");
-      // Another key may not use a session: it would act with that session's role.
-      if (session && (session.caller.name !== caller.name || session.caller.role !== caller.role)) {
-        return reply(res, 403, "the session belongs to another API key");
-      }
+      // A session belongs to the key that opened it, even when another key has the
+      // same name and role.
+      if (session && session.key !== key) return reply(res, 403, "the session belongs to another API key");
       if (!session) {
         if (req.method !== "POST" || !isInitializeRequest(body)) {
           return reply(res, 400, "no such session; start with an initialize request");
@@ -95,14 +95,14 @@ export async function serveHttp(
         const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sessionId) => {
-            sessions.set(sessionId, { transport, caller, lastSeen: Date.now() });
+            sessions.set(sessionId, { transport, key, lastSeen: Date.now() });
           },
         });
         transport.onclose = () => {
           if (transport.sessionId) sessions.delete(transport.sessionId);
         };
         await makeServer(caller).connect(transport);
-        session = { transport, caller, lastSeen: Date.now() };
+        session = { transport, key, lastSeen: Date.now() };
       }
       session.lastSeen = Date.now();
       await session.transport.handleRequest(req, res, body);

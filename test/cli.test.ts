@@ -109,6 +109,18 @@ describe("the command line", () => {
     expect(await names()).toEqual([]);
   }, 30_000);
 
+  it("refuses bad API keys before starting any upstream", async () => {
+    const child = spawn("node", [...CLI, "test/fixtures/silent.yaml", "--http", "0"],
+      { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, AGENTGUARD_KEYS: "short:ci:writer" } });
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    spawned.push({ child, events: [] });
+    const code = await within(new Promise<number | null>((r) => child.on("exit", r)), 10_000);
+    expect(code).toBe(1);
+    expect(stderr).toContain("the secret needs 16 characters or more");
+    expect(stderr).not.toContain("unready upstream");                // never started
+  }, 30_000);
+
   it("refuses --role over HTTP, where keys carry roles", async () => {
     const { events, exited } = gateway("test/fixtures/roles.yaml", "--http", "0", "--role", "reader");
     expect(await within(exited, 10_000)).toBe(1);

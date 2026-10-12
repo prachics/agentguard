@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
+import { Policy } from "../src/policy.js";
 
 describe("the configuration", () => {
   it("reads servers and tool rules", () => {
@@ -39,5 +40,15 @@ tools:
     ["an empty list of roles", "servers: {}\ntools:\n  f__x: {allow: true, kind: read, roles: []}"],
   ])("refuses %s", (_what, yaml) => {
     expect(() => parseConfig(yaml)).toThrow(/invalid configuration/);
+  });
+
+  it("loads a rule whose argument schema has an $id, as often as asked", () => {
+    const config = parseConfig(`
+servers: {}
+tools:
+  f__x: {allow: true, kind: read, args: {$id: "https://example.test/args", properties: {p: {type: string}}}}
+`);
+    expect(() => [new Policy(config.tools), new Policy(config.tools)]).not.toThrow();
+    expect(new Policy(config.tools).decide("f__x", { p: 1 }, { name: "t" }).reason).toBe("arguments.p must be string");
   });
 });
