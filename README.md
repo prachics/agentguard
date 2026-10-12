@@ -39,7 +39,9 @@ tools:
   cache), so a rule that outlived its tool, or a tool removed since the agent listed
   it, never reaches the upstream. If that server cannot list its tools, the call is
   refused. A call the agent cancels before it is forwarded is not forwarded, and a
-  cancellation of a running call is passed on to the upstream.
+  cancellation of a running call is passed on to the upstream. A call is forwarded
+  with its name and arguments; request metadata (`_meta`, such as a progress token)
+  is not passed on yet.
 - Every decision, refusals included, is written to stderr as a JSON line (stdout
   carries the stdio protocol). The gateway stops when the agent closes stdin, or on
   SIGINT/SIGTERM, and stops its upstream servers with it, those still starting

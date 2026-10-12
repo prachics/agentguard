@@ -2,8 +2,9 @@
  * The MCP server the agent talks to. It lists the upstream tools the policy
  * allows, named `<server>__<tool>`, and forwards a call only after the policy
  * allows it. A denied call is answered with a tool error saying why, without
- * reaching the upstream; an unknown tool is denied the same way, so the agent
- * learns nothing about tools it may not use.
+ * reaching the upstream; an unknown tool is refused the same way. A call is
+ * forwarded with its name and arguments; request metadata (`_meta`, such as a
+ * progress token) is not passed on yet.
  */
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
@@ -119,12 +120,14 @@ async function listAll(upstream: Upstream, signal?: AbortSignal): Promise<Tool[]
   let cursor: string | undefined;
   do {
     if (seen.size >= MAX_PAGES) throw new Error(`more than ${MAX_PAGES} pages of tools`);
-    const page = await upstream.client.listTools(cursor ? { cursor } : {}, { signal });
+    // Cursors are opaque: only a missing one ends the list, "" included.
+    const params = cursor !== undefined ? { cursor } : {};
+    const page = await upstream.client.listTools(params, { signal });
     tools.push(...page.tools);
     cursor = page.nextCursor;
     if (cursor !== undefined && seen.has(cursor)) throw new Error("a tool list cursor repeated");
     if (cursor !== undefined) seen.add(cursor);
-  } while (cursor);
+  } while (cursor !== undefined);
   return tools;
 }
 

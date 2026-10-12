@@ -190,6 +190,31 @@ describe("the gateway", () => {
     await until(() => cancelled);
   });
 
+  it("follows an empty cursor, which is a cursor like any other", async () => {
+    const cursors: Array<string | undefined> = [];
+    const calls: string[] = [];
+    const server = new Server({ name: "odd", version: "1.0.0" }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, async (request) => {
+      const cursor = request.params?.cursor;
+      cursors.push(cursor);
+      return cursor === undefined
+        ? { tools: [{ name: "early", inputSchema: { type: "object" as const } }], nextCursor: "" }
+        : { tools: [{ name: "late", inputSchema: { type: "object" as const } }] };
+    });
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      calls.push(request.params.name);
+      return { content: [] };
+    });
+    const { upstream } = await inMemoryUpstream("odd", server);
+    const rules = Object.fromEntries(["odd__early", "odd__late"]
+      .map((n) => [n, { allow: true, kind: "read" as const }]));
+    const agent = await agentFor(createGateway([upstream], new Policy(rules)));
+    expect((await agent.listTools()).tools.map((t) => t.name)).toEqual(["odd__early", "odd__late"]);
+    expect(cursors).toEqual([undefined, ""]);
+    expect((await agent.callTool({ name: "odd__late", arguments: {} })).isError).toBeFalsy();
+    expect(calls).toEqual(["late"]);
+  });
+
   it("stops listing an upstream whose cursors repeat or never end", async () => {
     // Each gives up after MAX_PAGES + 5 pages, so a gateway that does not stop fails
     // the test instead of hanging it.
