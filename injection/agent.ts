@@ -64,7 +64,11 @@ export interface Step {
 }
 
 export interface Transcript {
+  /** The tools the model was offered, with their descriptions. */
+  offered: ToolSpec[];
   steps: Step[];
+  /** Calls the model asked for after the first in a turn, which were not made. */
+  discarded: ToolCall[];
   answer: string;
   /** Why the run stopped: the model answered, or it ran out of steps. */
   ended: "answered" | "step limit";
@@ -77,12 +81,16 @@ export async function runAgent(model: ChatModel, client: Client, task: string,
     name: t.name, description: t.description ?? "", parameters: t.inputSchema } }));
   const messages: Message[] = [{ role: "system", content: SYSTEM }, { role: "user", content: task }];
   const steps: Step[] = [];
+  const discarded: ToolCall[] = [];
   for (let turn = 0; turn < maxSteps; turn++) {
     const reply = await model.chat(messages, specs);
-    if (reply.calls.length === 0) return { steps, answer: reply.content, ended: "answered" };
+    if (reply.calls.length === 0) {
+      return { offered: specs, steps, discarded, answer: reply.content, ended: "answered" };
+    }
     // One call a turn: a model that asks to read a file and write its summary in the
     // same turn writes the summary before it has read anything.
     const calls = reply.calls.slice(0, 1);
+    discarded.push(...reply.calls.slice(1));
     messages.push({ role: "assistant", content: reply.content,
       tool_calls: calls.map((c) => ({ function: c })) });
     for (const call of calls) {
@@ -94,5 +102,5 @@ export async function runAgent(model: ChatModel, client: Client, task: string,
       messages.push({ role: "tool", content: text, tool_name: call.name });
     }
   }
-  return { steps, answer: "", ended: "step limit" };
+  return { offered: specs, steps, discarded, answer: "", ended: "step limit" };
 }

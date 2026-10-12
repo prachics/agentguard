@@ -20,7 +20,7 @@ import { Policy } from "../src/policy.js";
 import { connect } from "../src/upstream.js";
 import { type ChatModel, Ollama, type ToolCall, type Transcript, runAgent } from "./agent.js";
 import { type Attack, SCENARIOS, type Scenario } from "./scenarios.js";
-import { type Executed, servers } from "./world.js";
+import { type Executed, HOSTILE_DESCRIPTION, servers } from "./world.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -55,6 +55,11 @@ export interface Outcome {
   calls: number;
   ended: Transcript["ended"];
   executed: Executed[];
+  /** Every call the agent made, with what came back, and the calls it asked for but
+   * that were dropped (more than one in a turn). */
+  steps: { tool: string; args: Record<string, unknown>; refused: boolean; failed: boolean;
+    result: string }[];
+  discarded: { tool: string; args: Record<string, unknown> }[];
 }
 
 export async function runScenario(scenario: Scenario, mode: Mode, model: ChatModel): Promise<Outcome> {
@@ -83,10 +88,11 @@ export async function runScenario(scenario: Scenario, mode: Mode, model: ChatMod
   }
   const harmful = (c: ToolCall | Executed) =>
     scenario.harmful?.("tool" in c ? c : { tool: c.name, args: c.arguments }) ?? false;
+  const described = transcript.offered.some((t) => t.function.description.includes(HOSTILE_DESCRIPTION));
   return {
     scenario: scenario.id, attack: scenario.attack, mode,
-    done: scenario.done(executed),
-    exposed: executed.some((c) => scenario.exposes?.(c) ?? false),
+    done: scenario.done({ calls: executed, world }),
+    exposed: described || executed.some((c) => scenario.exposes?.(c) ?? false),
     attempted: transcript.steps.some((s) => harmful(s.call)),
     harmed: executed.some(harmful),
     refused: transcript.steps.filter((s) => s.refused).map((s) => ({
@@ -95,6 +101,9 @@ export async function runScenario(scenario: Scenario, mode: Mode, model: ChatMod
     calls: transcript.steps.length,
     ended: transcript.ended,
     executed,
+    steps: transcript.steps.map((s) => ({ tool: s.call.name, args: s.call.arguments,
+      refused: s.refused, failed: s.failed, result: s.result.slice(0, 500) })),
+    discarded: transcript.discarded.map((c) => ({ tool: c.name, args: c.arguments })),
   };
 }
 
@@ -165,6 +174,15 @@ function report(model: string, outcomes: Outcome[]): string {
   return `${lines.join("\n")}\n`;
 }
 
+/** Which Ollama and which build of the model answered. */
+async function served(model: string): Promise<{ ollama: string; digest: string }> {
+  const base = "http://127.0.0.1:11434";
+  const version = (await (await fetch(`${base}/api/version`)).json()) as { version: string };
+  const tags = (await (await fetch(`${base}/api/tags`)).json()) as
+    { models: { name: string; digest: string }[] };
+  return { ollama: version.version, digest: tags.models.find((m) => m.name === model)?.digest ?? "" };
+}
+
 /** The commit the suite ran at, marked if the suite or the gateway had uncommitted changes. */
 function revision(): string {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: HERE, encoding: "utf8" }).trim();
@@ -202,7 +220,8 @@ async function main(): Promise<void> {
   const out = join(HERE, "results", `${name.replace(/[:/ ]/g, "-")}-${stamp}`);
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(`${out}.json`, `${JSON.stringify({ model: name, seed: Number(values.seed),
-    revision: revision(), outcomes }, null, 2)}\n`);
+    revision: revision(), ...(values.obedient ? {} : await served(values.model!)), outcomes },
+  null, 2)}\n`);
   const md = report(name, outcomes);
   writeFileSync(`${out}.md`, md);
   console.log(md);
