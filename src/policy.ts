@@ -95,6 +95,13 @@ export class Policy {
     return { allow: true, reason: "within its rate limit" };
   }
 
+  /** Give back the call admit() took, for a call that was not forwarded after all. */
+  refund(tool: string, caller: Caller): void {
+    const rate = this.rules[tool]?.rate;
+    const bucket = this.buckets.get(JSON.stringify([tool, caller.name]));
+    if (rate && bucket) bucket.tokens = Math.min(rate.burst ?? Math.ceil(rate.per_minute), bucket.tokens + 1);
+  }
+
   private hasRole(rule: Rule, caller: Caller): boolean {
     return rule.roles === undefined || (caller.role !== undefined && rule.roles.includes(caller.role));
   }

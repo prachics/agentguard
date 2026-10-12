@@ -89,7 +89,8 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       let decided: Approval;
       try {
         const asked = await approvals.store.requestApproval({ tool: name, caller: caller.name,
-          ...(caller.role ? { role: caller.role } : {}), arguments: request.params.arguments ?? {} });
+          ...(caller.role ? { role: caller.role } : {}), arguments: request.params.arguments ?? {} },
+          approvals.timeoutMs);
         approval = asked.id;
         decided = await approvals.store.waitForDecision(asked.id, approvals.timeoutMs, extra.signal);
       } catch (error) {
@@ -105,6 +106,7 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
     try {
       await write(true, reason, approval);
     } catch (error) {
+      policy.refund(name, caller);           // not forwarded, so not counted
       return refusal(name, `the decision could not be written to the audit log: ${message(error)}`);
     }
     // Passing the signal on tells the upstream when the agent cancels a running call.

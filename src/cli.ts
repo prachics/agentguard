@@ -90,7 +90,7 @@ async function start(): Promise<void> {
     throw new Error("rules that need an approval need --admin, where approvers decide them");
   }
   if (databaseUrl) {
-    store = Store.connect(databaseUrl);
+    store = Store.connect(databaseUrl, undefined, log);
     await store.open();
   }
   for (const [name, server] of Object.entries(config.servers)) {
@@ -107,7 +107,7 @@ async function start(): Promise<void> {
     await store?.recordAudit(event);
   };
   const approvals = store ? { store, timeoutMs: config.approvals.timeout_seconds * 1000 } : undefined;
-  if (store && adminKeys) {
+  if (store && adminKeys && values.admin !== undefined) {
     admin = await serveAdmin(store, adminKeys, adminPort);
     log({ event: "admin", url: `http://127.0.0.1:${admin.port}/admin` });
   }

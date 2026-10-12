@@ -91,27 +91,37 @@ approvals: {timeout_seconds: 55}
 
 ```bash
 docker compose up -d                          # Postgres on 127.0.0.1:5435
-export AGENTGUARD_DATABASE_URL=postgresql://agentguard:agentguard_dev_password@127.0.0.1:5435/agentguard
-export AGENTGUARD_ADMIN_KEYS=<secret>:alice:approver
+export AGENTGUARD_DATABASE_URL='postgresql://agentguard:agentguard_dev_password@127.0.0.1:5435/agentguard'
+export AGENTGUARD_ADMIN_KEYS='SECRET:alice:approver'        # SECRET: 16 characters or more
 npx tsx src/cli.ts --config agentguard.yaml --admin 3334
-curl -H "Authorization: Bearer <secret>" http://127.0.0.1:3334/admin/approvals?status=pending
-curl -X POST -H "Authorization: Bearer <secret>" http://127.0.0.1:3334/admin/approvals/<id>/approve
+curl -H 'Authorization: Bearer SECRET' 'http://127.0.0.1:3334/admin/approvals?status=pending'
+curl -X POST -H 'Authorization: Bearer SECRET' 'http://127.0.0.1:3334/admin/approvals/ID/approve'
+curl -H 'Authorization: Bearer SECRET' 'http://127.0.0.1:3334/admin/audit?limit=100'
 ```
 
-- A call to a tool whose rule says `approval: true` passes every other check first,
-  then waits as a pending approval (the tool, the caller, the role and the arguments)
-  until an approver approves or denies it on the admin API, or the timeout passes.
-  Approved, it is forwarded (the allowance is used then); denied, the agent is told
-  who denied it and why; a call the agent cancels cancels its approval. An approval
-  is decided once: the decision is a conditional update, so a second one gets 409,
-  and it reaches the waiting call through Postgres `LISTEN`/`NOTIFY`.
+Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` and `/deny`
+(an optional JSON body `{"note": "…"}`, shown to the agent), `GET /admin/audit?limit=…`.
+
+- A call to a tool whose rule says `approval: true` is checked against its rule, role
+  and arguments, and the tool is found upstream; then it waits as a pending approval
+  (the tool, the caller, the role and the arguments) until an approver approves or
+  denies it on the admin API, or the timeout passes. Approval is not the last word:
+  the rate limit still applies, and the call is forwarded only once its allow is
+  written to the audit log. Denied, the agent is told who denied it and why; a call
+  the agent cancels cancels its approval. An approval also carries its deadline, so
+  one left pending by a stopped gateway is expired on the next start, and no approver
+  can approve a call that has stopped waiting. An approval is decided once: the
+  decision is a conditional update, so a second one gets 409, and it reaches the
+  waiting call through Postgres `LISTEN`/`NOTIFY`.
 - The admin API listens on 127.0.0.1 with the MCP endpoint's Host check, refuses any
   request with an Origin, and takes keys from `AGENTGUARD_ADMIN_KEYS`
   (`secret:name:role`): approvers decide, auditors only read. The approver's name is
   what the audit log and the agent see.
 - With a database, every decision is also written to the `audit` table, which
   triggers keep append-only (no UPDATE, DELETE or TRUNCATE). A call is forwarded only
-  after its allow is written; if the write fails, the call is refused.
+  after its allow is written; if the write fails, the call is refused and its rate
+  allowance given back. A lost database connection is reopened: the one that listens
+  for decisions is replaced, and waiting calls read their approval again.
 - MCP clients give up on a request after their own timeout (60 s by default in the
   TypeScript SDK), so the approval timeout should be shorter, or the agent's longer.
   Progress notifications that would keep a waiting request alive are not sent yet.

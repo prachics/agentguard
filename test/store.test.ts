@@ -36,7 +36,7 @@ describe("the store", () => {
   });
 
   dbIt("decides an approval once", async () => {
-    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: { path: "a" } });
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: { path: "a" } }, 60_000);
     expect(asked.status).toBe("pending");
     expect(await store.decide(asked.id, "approved", "alice")).toMatchObject({ status: "approved", decided_by: "alice" });
     expect(await store.decide(asked.id, "denied", "bob")).toBeUndefined();
@@ -44,7 +44,7 @@ describe("the store", () => {
   });
 
   dbIt("wakes a waiting call when its approval is decided", async () => {
-    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} });
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
     setTimeout(() => void store.decide(asked.id, "denied", "bob", "not today"), 100);
     const started = Date.now();
     const decided = await store.waitForDecision(asked.id, 5_000);
@@ -53,9 +53,9 @@ describe("the store", () => {
   });
 
   dbIt("expires an approval nobody decides, and cancels one the agent gives up on", async () => {
-    const late = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} });
+    const late = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
     expect((await store.waitForDecision(late.id, 100)).status).toBe("expired");
-    const dropped = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} });
+    const dropped = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 50);
     expect((await store.waitForDecision(dropped.id, 5_000, controller.signal)).status).toBe("cancelled");
@@ -63,8 +63,53 @@ describe("the store", () => {
   });
 
   dbIt("finds a decision made before it started waiting", async () => {
-    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} });
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
     await store.decide(asked.id, "approved", "alice");
     expect((await store.waitForDecision(asked.id, 5_000)).status).toBe("approved");
+  });
+
+  dbIt("cancels at once when the agent gave up before the wait began", async () => {
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
+    const controller = new AbortController();
+    controller.abort();
+    const started = Date.now();
+    expect((await store.waitForDecision(asked.id, 5_000, controller.signal)).status).toBe("cancelled");
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  dbIt("lets one of two competing decisions land", async () => {
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
+    const results = await Promise.all([store.decide(asked.id, "approved", "alice"),
+      store.decide(asked.id, "denied", "bob"), store.decide(asked.id, "expired", null)]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+  });
+
+  dbIt("lets no approver decide an approval whose time is up, even with nobody waiting", async () => {
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 50);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(await store.decide(asked.id, "approved", "alice")).toBeUndefined();
+    expect(await store.expireOverdue()).toBe(1);                  // as on the next start
+    expect((await store.approval(asked.id))?.status).toBe("expired");
+  });
+
+  dbIt("listens again after losing its connection, and still wakes the waiting call", async () => {
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 60_000);
+    const waiting = store.waitForDecision(asked.id, 10_000);
+    const admin = new pg.Client({ connectionString: DATABASE_URL });
+    await admin.connect();
+    try {
+      // Every connection of this store: the listener, and idle ones in the pool.
+      const { rowCount } = await admin.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+        [`agentguard ${schema}`]);
+      expect(rowCount).toBeGreaterThan(0);
+    } finally {
+      await admin.end();
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    const started = Date.now();
+    await store.decide(asked.id, "approved", "alice");
+    expect((await waiting).status).toBe("approved");
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 });

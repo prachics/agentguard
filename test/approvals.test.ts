@@ -4,7 +4,19 @@ import type { Rule } from "../src/config.js";
 import { Keys } from "../src/keys.js";
 import type { Store } from "../src/store.js";
 import { databaseAvailable, freshStore } from "./db.js";
-import { agentThroughGateway, text } from "./helpers.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createGateway } from "../src/gateway.js";
+import { Policy } from "../src/policy.js";
+import { agentThroughGateway, filesServer, inMemoryUpstream, text } from "./helpers.js";
+
+async function agentFor(gateway: ReturnType<typeof createGateway>) {
+  const [agentSide, gatewaySide] = InMemoryTransport.createLinkedPair();
+  await gateway.connect(gatewaySide);
+  const agent = new Client({ name: "agent", version: "1.0.0" });
+  await agent.connect(agentSide);
+  return agent;
+}
 
 const available = await databaseAvailable();
 const dbIt = available ? it : it.skip;
@@ -100,6 +112,62 @@ describe("approvals", () => {
   });
 });
 
+describe("writing decisions down", () => {
+  /** An audit sink the test resolves or rejects by hand. */
+  function sink() {
+    const pending: Array<{ allow: boolean; settle: (ok: boolean) => void }> = [];
+    const audit = (event: { allow: boolean }) => new Promise<void>((resolve, reject) => {
+      pending.push({ allow: event.allow, settle: (ok) => (ok ? resolve() : reject(new Error("disk full"))) });
+    });
+    return { pending, audit };
+  }
+
+  async function settled(pending: unknown[], count: number) {
+    for (let i = 0; i < 200 && pending.length < count; i++) await new Promise((r) => setTimeout(r, 5));
+    expect(pending.length).toBe(count);
+  }
+
+  it("forwards a call only once its allow is written", async () => {
+    const { pending, audit } = sink();
+    const files = filesServer();
+    const { upstream } = await inMemoryUpstream("files", files.server);
+    const agent = await agentFor(createGateway([upstream], new Policy(RULES), audit));
+    const call = agent.callTool({ name: "files__read_file", arguments: { path: "a" } });
+    await settled(pending, 1);
+    expect(files.calls).toEqual([]);                       // not while the write is pending
+    pending[0]!.settle(true);
+    expect(text(await call)).toBe("contents of a");
+    expect(files.calls).toEqual(["read_file a"]);
+  });
+
+  it("refuses a call whose allow cannot be written, and gives back its allowance", async () => {
+    const { pending, audit } = sink();
+    const files = filesServer();
+    const { upstream } = await inMemoryUpstream("files", files.server);
+    const once: Record<string, Rule> = { files__read_file: { allow: true, kind: "read", rate: { per_minute: 1 } } };
+    const agent = await agentFor(createGateway([upstream], new Policy(once, () => 0), audit));
+    const first = agent.callTool({ name: "files__read_file", arguments: { path: "a" } });
+    await settled(pending, 1);
+    pending[0]!.settle(false);
+    expect(text(await first)).toContain("could not be written to the audit log: disk full");
+    const second = agent.callTool({ name: "files__read_file", arguments: { path: "a" } });
+    await settled(pending, 2);
+    pending[1]!.settle(true);
+    expect(text(await second)).toBe("contents of a");     // the allowance was given back
+    expect(files.calls).toEqual(["read_file a"]);
+  });
+
+  it("still refuses a denied call when its refusal cannot be written", async () => {
+    const { pending, audit } = sink();
+    const { upstream } = await inMemoryUpstream("files", filesServer().server);
+    const agent = await agentFor(createGateway([upstream], new Policy(RULES), audit));
+    const call = agent.callTool({ name: "files__delete_file", arguments: { path: "a" } });
+    await settled(pending, 1);
+    pending[0]!.settle(false);
+    expect(text(await call)).toContain("no rule for files__delete_file");
+  });
+});
+
 describe("the admin API", () => {
   const APPROVER = "p".repeat(24);
   const AUDITOR = "q".repeat(24);
@@ -116,7 +184,7 @@ describe("the admin API", () => {
   dbIt("lets an approver decide, once, and an auditor only read", async () => {
     const { server, call } = await admin();
     try {
-      const asked = await store.requestApproval({ tool: "files__write_file", caller: "ci", arguments: {} });
+      const asked = await store.requestApproval({ tool: "files__write_file", caller: "ci", arguments: {} }, 60_000);
       expect((await call("/approvals?status=pending")).status).toBe(401);
       const listed = await (await call("/approvals?status=pending", AUDITOR)).json();
       expect(listed.approvals.map((a: { id: string }) => a.id)).toEqual([asked.id]);

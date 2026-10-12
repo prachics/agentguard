@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   status       TEXT        NOT NULL
                CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'cancelled')),
   requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Past this, no approver may decide it: the call that asked has given up.
+  expires_at   TIMESTAMPTZ NOT NULL,
   decided_by   TEXT,
   decided_at   TIMESTAMPTZ,
   note         TEXT,
@@ -75,33 +77,75 @@ export interface AuditRow extends AuditEvent {
 
 export class Store {
   private listener: pg.PoolClient | undefined;
+  private closed = false;
   private readonly waiters = new Map<string, Set<() => void>>();
 
   /** `schema`, for tests: every table lives in it, created if missing. */
-  constructor(private readonly pool: pg.Pool, private readonly schema?: string) {}
-
-  static connect(url: string, schema?: string): Store {
-    const options = schema ? `-c search_path=${schema}` : undefined;
-    return new Store(new pg.Pool({ connectionString: url, max: 5, options }), schema);
+  constructor(private readonly pool: pg.Pool, private readonly schema?: string,
+    private readonly log: (event: object) => void = () => {}) {
+    // An idle connection the server closed: the pool drops it and opens another
+    // when one is needed. Unhandled, the error would end the process.
+    pool.on("error", (error) => log({ event: "database", error: error.message }));
   }
 
-  /** Create what is missing, and start listening for decisions. */
+  static connect(url: string, schema?: string, log?: (event: object) => void): Store {
+    const options = schema ? `-c search_path=${schema}` : undefined;
+    return new Store(new pg.Pool({ connectionString: url, max: 5, options,
+      application_name: schema ? `agentguard ${schema}` : "agentguard" }), schema, log);
+  }
+
+  /** Create what is missing, expire what was left waiting, and listen for decisions. */
   async open(): Promise<void> {
     if (this.schema) await this.pool.query(`CREATE SCHEMA IF NOT EXISTS ${this.schema}`);
     await this.pool.query(SCHEMA);
-    // One connection kept for LISTEN; notifications wake the calls waiting on them.
+    await this.expireOverdue();
+    await this.listen();
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.listener?.release();
+    this.listener = undefined;
+    await this.pool.end();
+  }
+
+  /**
+   * One connection is kept for LISTEN. If it is lost, another is opened (retrying
+   * every second), and every waiting call is woken to read its approval again,
+   * since a decision may have been announced while nobody was listening.
+   */
+  private async listen(): Promise<void> {
     const listener = await this.pool.connect();
     listener.on("notification", (message) => {
       for (const wake of this.waiters.get(message.payload ?? "") ?? []) wake();
+    });
+    listener.on("error", (error) => {
+      this.log({ event: "database", error: error.message, listening: false });
+      listener.release(error);
+      if (this.listener === listener) this.listener = undefined;
+      void this.relisten();
     });
     await listener.query(`LISTEN ${CHANNEL}`);
     this.listener = listener;
   }
 
-  async close(): Promise<void> {
-    this.listener?.release();
-    this.listener = undefined;
-    await this.pool.end();
+  private async relisten(): Promise<void> {
+    while (!this.closed && !this.listener) {
+      try {
+        await this.listen();
+        for (const set of this.waiters.values()) for (const wake of set) wake();
+      } catch {
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  }
+
+  /** Pending approvals whose time is up are expired, also those a stopped process left. */
+  async expireOverdue(): Promise<number> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE approvals SET status = 'expired', decided_at = now()
+       WHERE status = 'pending' AND expires_at <= now()`);
+    return rowCount ?? 0;
   }
 
   async recordAudit(event: AuditEvent): Promise<void> {
@@ -120,13 +164,13 @@ export class Store {
       approval: r.approval ?? undefined }));
   }
 
-  async requestApproval(request: { tool: string; caller: string; role?: string; arguments: unknown }):
-    Promise<Approval> {
+  async requestApproval(request: { tool: string; caller: string; role?: string; arguments: unknown },
+    timeoutMs: number): Promise<Approval> {
     const { rows } = await this.pool.query(
-      `INSERT INTO approvals (id, tool, caller, role, arguments, status)
-       VALUES ($1, $2, $3, $4, $5, 'pending') RETURNING *`,
+      `INSERT INTO approvals (id, tool, caller, role, arguments, status, expires_at)
+       VALUES ($1, $2, $3, $4, $5, 'pending', now() + $6 * interval '1 millisecond') RETURNING *`,
       [randomUUID(), request.tool, request.caller, request.role ?? null,
-        JSON.stringify(request.arguments ?? {})]);
+        JSON.stringify(request.arguments ?? {}), timeoutMs]);
     return rows[0];
   }
 
@@ -151,9 +195,12 @@ export class Store {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
+      // An approver may not decide what has run out of time; expiring and cancelling may.
       const { rows } = await client.query(
         `UPDATE approvals SET status = $2, decided_by = $3, decided_at = now(), note = $4
-         WHERE id = $1 AND status = 'pending' RETURNING *`, [id, status, by, note ?? null]);
+         WHERE id = $1 AND status = 'pending'
+           AND (expires_at > now() OR $2 IN ('expired', 'cancelled')) RETURNING *`,
+        [id, status, by, note ?? null]);
       if (rows.length) await client.query("SELECT pg_notify($1, $2)", [CHANNEL, id]);
       await client.query("COMMIT");          // the notification goes out with the commit
       return rows[0];
@@ -171,28 +218,41 @@ export class Store {
    * if a decision lands at the same moment as the timeout, the decision stands.
    */
   async waitForDecision(id: string, timeoutMs: number, signal?: AbortSignal): Promise<Approval> {
+    const deadline = Date.now() + timeoutMs;
+    // A nudge (a notification, a reconnect, the abort) between two reads is kept as
+    // `nudged`, so one that lands before the wait starts is not lost.
+    let nudged = false;
     let wake = () => {};
-    const woken = new Promise<void>((resolve) => { wake = resolve; });
+    const nudge = () => {
+      nudged = true;
+      wake();
+    };
     const set = this.waiters.get(id) ?? new Set();
-    set.add(wake);
+    set.add(nudge);
     this.waiters.set(id, set);
-    const timer = setTimeout(wake, timeoutMs);
-    const onAbort = () => wake();
-    signal?.addEventListener("abort", onAbort);
+    signal?.addEventListener("abort", nudge);
     try {
       // Listening before this read, so a decision made in between is not missed.
       let current = await this.approval(id);
-      if (current?.status === "pending") {
-        await woken;
+      while (current?.status === "pending" && !signal?.aborted && Date.now() < deadline) {
+        if (!nudged) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, deadline - Date.now());
+            wake = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+        }
+        nudged = false;
         current = await this.approval(id);
       }
       if (current?.status !== "pending") return current as Approval;
       const ending = signal?.aborted ? "cancelled" : "expired";
       return (await this.decide(id, ending, null)) ?? (await this.approval(id)) as Approval;
     } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      set.delete(wake);
+      signal?.removeEventListener("abort", nudge);
+      set.delete(nudge);
       if (!set.size) this.waiters.delete(id);
     }
   }

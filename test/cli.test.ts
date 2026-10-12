@@ -6,6 +6,8 @@ import pg from "pg";
 import { DATABASE_URL, databaseAvailable } from "./db.js";
 import { text } from "./helpers.js";
 
+const dbIt = (await databaseAvailable()) ? it : it.skip;
+
 const CLI = ["--import", "tsx", "src/cli.ts", "--config"];
 
 function alive(pid: number): boolean {
@@ -130,6 +132,31 @@ describe("the command line", () => {
     expect(events.some((e) => e.event === "unready upstream")).toBe(false);
   }, 30_000);
 
+  dbIt("runs with a database and admin keys but no --admin, writing decisions down", async () => {
+    const schema = `cli_${Math.random().toString(36).slice(2, 10)}`;
+    const admin = new pg.Client({ connectionString: DATABASE_URL });
+    await admin.connect();
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const transport = new StdioClientTransport({
+      command: "node", args: [...CLI, "test/fixtures/stdio.yaml"], stderr: "ignore",
+      env: { ...process.env as Record<string, string>,
+        AGENTGUARD_DATABASE_URL: `${DATABASE_URL}?options=${encodeURIComponent(`-c search_path=${schema}`)}`,
+        AGENTGUARD_ADMIN_KEYS: `${"p".repeat(24)}:alice:approver` },
+    });
+    const agent = new Client({ name: "agent", version: "1.0.0" });
+    try {
+      await agent.connect(transport);
+      expect(text(await agent.callTool({ name: "files__read_file", arguments: { path: "notes.txt" } })))
+        .toBe("remember the milk");
+      const { rows } = await admin.query(`SELECT tool, allow FROM ${schema}.audit`);
+      expect(rows).toEqual([{ tool: "files__read_file", allow: true }]);
+    } finally {
+      await agent.close();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.end();
+    }
+  }, 30_000);
+
   it("refuses approvals without a database or an admin API, before starting upstreams", async () => {
     const run = async (env: Record<string, string>, ...args: string[]) => {
       const child = spawn("node", [...CLI, "test/fixtures/approvals.yaml", ...args],
@@ -151,8 +178,7 @@ describe("the command line", () => {
     expect(noKeys.stderr).not.toContain('"event":"upstream"');
   }, 30_000);
 
-  it("holds a write for approval and runs it once an approver approves", async () => {
-    if (!(await databaseAvailable())) return;
+  dbIt("holds a write for approval and runs it once an approver approves", async () => {
     const schema = `cli_${Math.random().toString(36).slice(2, 10)}`;
     const admin = new pg.Client({ connectionString: DATABASE_URL });
     await admin.connect();

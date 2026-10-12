@@ -1,13 +1,7 @@
 /**
- * The admin API, on its own port: approvers see pending approvals and decide them;
- * approvers and auditors read the audit log. Keys come from AGENTGUARD_ADMIN_KEYS
- * (`secret:name:role`, role `approver` or `auditor`); the name is who decided.
- * Bound to localhost, with the same Host and Origin checks as the MCP endpoint.
- *
- *   GET  /admin/approvals?status=pending
- *   POST /admin/approvals/<id>/approve   {"note": "..."} optional
- *   POST /admin/approvals/<id>/deny      {"note": "..."} optional
- *   GET  /admin/audit?limit=100
+ * The admin API (routes in the README), on its own port and bound to localhost:
+ * approvers decide approvals, approvers and auditors read them and the audit log.
+ * Any request with an Origin is refused: nothing here is meant for a browser page.
  */
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -30,7 +24,6 @@ export async function serveAdmin(store: Store, keys: Keys, port: number): Promis
   const http = createServer(async (req, res) => {
     try {
       if (!hosts.has(req.headers.host ?? "")) return send(res, 403, { error: "unexpected Host header" });
-      // Browsers send an Origin; nothing here is meant to be called from a page.
       if (req.headers.origin !== undefined) return send(res, 403, { error: "origin not allowed" });
       const found = keys.find(req.headers.authorization);
       if (!found || !ROLES.has(found.caller.role ?? "")) {
@@ -39,6 +32,7 @@ export async function serveAdmin(store: Store, keys: Keys, port: number): Promis
       const who = found.caller;
       const url = new URL(req.url ?? "/", "http://x");
       if (req.method === "GET" && url.pathname === "/admin/approvals") {
+        await store.expireOverdue();
         const status = url.searchParams.get("status");
         if (status !== null && !STATUSES.has(status)) return send(res, 400, { error: "unknown status" });
         return send(res, 200, { approvals: await store.approvals((status ?? undefined) as Status | undefined) });
