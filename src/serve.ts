@@ -1,56 +1,114 @@
 /**
  * Serving the gateway over Streamable HTTP: one gateway session per client,
- * created on its initialize request. Bound to localhost by default, since this
- * milestone has no caller authentication.
+ * created on its initialize request. Bound to localhost by default, since there
+ * is no caller authentication yet.
+ *
+ * Loopback alone does not keep browsers out: a page can rebind its own hostname to
+ * 127.0.0.1 and call the server with that hostname in Host, or call it directly
+ * with its own Origin. Requests are accepted only with this server's own Host, and,
+ * when they carry an Origin (browsers always do), an allowed one.
  */
 import { randomUUID } from "node:crypto";
-import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server as HttpServer,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 
 const MAX_BODY_BYTES = 1_000_000;
 
+export interface HttpOptions {
+  host?: string;
+  /** Origins allowed besides this server's own (http://127.0.0.1:<port>, http://localhost:<port>). */
+  allowedOrigins?: string[];
+  /** A session unused this long is closed. */
+  idleSeconds?: number;
+  maxSessions?: number;
+}
+
+interface Session {
+  transport: StreamableHTTPServerTransport;
+  lastSeen: number;
+}
+
 export async function serveHttp(
   makeServer: () => Server,
   port: number,
-  host = "127.0.0.1",
+  options: HttpOptions = {},
 ): Promise<HttpServer> {
-  const sessions = new Map<string, StreamableHTTPServerTransport>();
+  const { host = "127.0.0.1", idleSeconds = 1800, maxSessions = 100 } = options;
+  const sessions = new Map<string, Session>();
+  let hosts = new Set<string>();
+  let origins = new Set<string>();
 
   const http = createServer(async (req, res) => {
     try {
+      if (!hosts.has(req.headers.host ?? "")) return reply(res, 403, "unexpected Host header");
+      const origin = req.headers.origin;
+      if (origin !== undefined && !origins.has(origin)) return reply(res, 403, "origin not allowed");
       if (new URL(req.url ?? "/", "http://x").pathname !== "/mcp") {
         res.writeHead(404).end();
         return;
       }
       const body = req.method === "POST" ? await readJson(req) : undefined;
       const id = req.headers["mcp-session-id"];
-      let transport = typeof id === "string" ? sessions.get(id) : undefined;
-      if (!transport) {
+      let session = typeof id === "string" ? sessions.get(id) : undefined;
+      if (!session) {
         if (req.method !== "POST" || !isInitializeRequest(body)) {
-          reply(res, 400, "no such session; start with an initialize request");
-          return;
+          return reply(res, 400, "no such session; start with an initialize request");
         }
-        const created: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
+        if (sessions.size >= maxSessions) return reply(res, 503, "too many open sessions");
+        const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sessionId) => {
-            sessions.set(sessionId, created);
+            sessions.set(sessionId, { transport, lastSeen: Date.now() });
           },
         });
-        created.onclose = () => {
-          if (created.sessionId) sessions.delete(created.sessionId);
+        transport.onclose = () => {
+          if (transport.sessionId) sessions.delete(transport.sessionId);
         };
-        await makeServer().connect(created);
-        transport = created;
+        await makeServer().connect(transport);
+        session = { transport, lastSeen: Date.now() };
       }
-      await transport.handleRequest(req, res, body);
+      session.lastSeen = Date.now();
+      await session.transport.handleRequest(req, res, body);
     } catch (error) {
       if (!res.headersSent) reply(res, error instanceof BodyError ? 413 : 400, String(error));
     }
   });
 
-  await new Promise<void>((resolve) => http.listen(port, host, resolve));
+  // Clients that stop without ending their session (the SDK's close() does not)
+  // would otherwise be kept forever.
+  const sweeper = setInterval(() => {
+    const cutoff = Date.now() - idleSeconds * 1000;
+    for (const [id, session] of sessions) {
+      if (session.lastSeen < cutoff) {
+        sessions.delete(id);
+        void session.transport.close();
+      }
+    }
+  }, Math.min(60_000, idleSeconds * 500)).unref();
+  http.on("close", () => {
+    clearInterval(sweeper);
+    for (const session of sessions.values()) void session.transport.close();
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    http.once("error", reject);
+    http.listen(port, host, () => {
+      http.off("error", reject);
+      resolve();
+    });
+  });
+  const bound = (http.address() as AddressInfo).port;
+  const names = host === "127.0.0.1" || host === "localhost" ? ["127.0.0.1", "localhost"] : [host];
+  hosts = new Set(names.map((n) => `${n}:${bound}`));
+  origins = new Set([...names.map((n) => `http://${n}:${bound}`), ...(options.allowedOrigins ?? [])]);
   return http;
 }
 
@@ -67,7 +125,7 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-function reply(res: import("node:http").ServerResponse, status: number, message: string): void {
+function reply(res: ServerResponse, status: number, message: string): void {
   res.writeHead(status, { "content-type": "application/json" }).end(
     JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message }, id: null }),
   );

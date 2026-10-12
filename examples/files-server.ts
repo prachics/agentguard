@@ -22,3 +22,4 @@ server.registerTool("delete_file", { description: "Delete a file",
 });
 
 await server.connect(new StdioServerTransport());
+process.stdin.on("end", () => process.exit(0));    // the client went away

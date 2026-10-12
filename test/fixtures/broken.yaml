@@ -1,0 +1,4 @@
+servers:
+  files: {command: node, args: [--import, tsx, examples/files-server.ts]}
+  missing: {command: /nonexistent/mcp-server}
+tools: {}

@@ -35,11 +35,23 @@ export function filesServer(): Files {
   return { server, calls };
 }
 
+/** An upstream reachable in memory, with every request it receives counted. */
+export async function inMemoryUpstream(name: string, server: { connect: McpServer["connect"] }) {
+  const [toGateway, toServer] = InMemoryTransport.createLinkedPair();
+  await server.connect(toServer);
+  const upstream = await connect(name, toGateway);
+  const requests: string[] = [];
+  const send = toGateway.send.bind(toGateway);
+  toGateway.send = async (message, options) => {
+    if ("method" in message) requests.push(message.method);
+    return send(message, options);
+  };
+  return { upstream, requests };
+}
+
 export async function agentThroughGateway(rules: Record<string, Rule>) {
   const files = filesServer();
-  const [upToGateway, upToServer] = InMemoryTransport.createLinkedPair();
-  await files.server.connect(upToServer);
-  const upstream = await connect("files", upToGateway);
+  const { upstream, requests } = await inMemoryUpstream("files", files.server);
 
   const audit: AuditEvent[] = [];
   const gateway = createGateway([upstream], new Policy(rules), (e) => audit.push(e));
@@ -47,7 +59,7 @@ export async function agentThroughGateway(rules: Record<string, Rule>) {
   await gateway.connect(gatewaySide);
   const agent = new Client({ name: "agent", version: "1.0.0" });
   await agent.connect(agentSide);
-  return { agent, files, audit };
+  return { agent, files, audit, requests };
 }
 
 export function text(result: unknown): string {

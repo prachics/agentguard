@@ -1,15 +1,59 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { describe, expect, it } from "vitest";
 import { text } from "./helpers.js";
 
-describe("the command line, end to end over stdio", () => {
-  it("runs the example configuration between an agent and a real upstream process", async () => {
+const CLI = ["--import", "tsx", "src/cli.ts", "--config"];
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The CLI as a child process, with its stderr JSON lines collected. */
+function gateway(config: string): { child: ChildProcess; events: Array<Record<string, unknown>>;
+  exited: Promise<number | null> } {
+  const child = spawn("node", [...CLI, config], { stdio: ["pipe", "pipe", "pipe"] });
+  const events: Array<Record<string, unknown>> = [];
+  let buffer = "";
+  child.stderr?.on("data", (chunk: Buffer) => {
+    buffer += chunk.toString();
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      try {
+        events.push(JSON.parse(line));
+      } catch {
+        // an upstream's own stderr, not ours
+      }
+    }
+  });
+  const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+  return { child, events, exited };
+}
+
+async function until(check: () => boolean, ms = 15_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+describe("the command line", () => {
+  it("runs the example configuration end to end and logs each decision", async () => {
+    const stderr: string[] = [];
+    const transport = new StdioClientTransport({
+      command: "node", args: [...CLI, "examples/agentguard.yaml"], stderr: "pipe",
+    });
+    transport.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
     const agent = new Client({ name: "agent", version: "1.0.0" });
-    await agent.connect(new StdioClientTransport({
-      command: "npx", args: ["tsx", "src/cli.ts", "--config", "examples/agentguard.yaml"],
-      stderr: "pipe",
-    }));
+    await agent.connect(transport);
     try {
       const names = (await agent.listTools()).tools.map((t) => t.name).sort();
       expect(names).toEqual(["files__read_file", "files__write_file"]);
@@ -17,10 +61,31 @@ describe("the command line, end to end over stdio", () => {
       expect(text(read)).toBe("remember the milk");
       const denied = await agent.callTool({ name: "files__delete_file", arguments: { path: "notes.txt" } });
       expect(denied.isError).toBe(true);
-      const still = await agent.callTool({ name: "files__read_file", arguments: { path: "notes.txt" } });
-      expect(text(still)).toBe("remember the milk");
     } finally {
       await agent.close();
     }
+    const decisions = stderr.join("").split("\n").filter((l) => l.startsWith("{"))
+      .map((l) => JSON.parse(l)).filter((e) => "tool" in e);
+    expect(decisions.map((e) => [e.tool, e.allow])).toEqual([
+      ["files__read_file", true], ["files__delete_file", false]]);
+  }, 30_000);
+
+  it("stops, and stops its upstream, when the agent closes stdin", async () => {
+    const { child, events, exited } = gateway("test/fixtures/stdio.yaml");
+    await until(() => events.some((e) => e.event === "upstream"));
+    const pid = events.find((e) => e.event === "upstream")?.pid as number;
+    expect(alive(pid)).toBe(true);
+    child.stdin?.end();
+    expect(await exited).toBe(0);
+    await until(() => !alive(pid), 5_000);
+  }, 30_000);
+
+  it("closes the upstreams it started when a later one fails to start", async () => {
+    const { events, exited } = gateway("test/fixtures/broken.yaml");
+    expect(await exited).toBe(1);
+    const pid = events.find((e) => e.event === "upstream")?.pid as number;
+    expect(pid).toBeGreaterThan(0);
+    expect(events.some((e) => e.event === "failed")).toBe(true);
+    await until(() => !alive(pid), 5_000);
   }, 30_000);
 });

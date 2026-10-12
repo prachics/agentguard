@@ -16,13 +16,8 @@ const StdioServer = z
 
 const HttpServer = z.object({ url: z.string().url() }).strict();
 
-const ToolRule = z
-  .object({
-    allow: z.boolean(),
-    // Read tools look; write tools change something. Later milestones treat them differently.
-    kind: z.enum(["read", "write"]),
-  })
-  .strict();
+// `kind` is recorded but not yet acted on.
+const ToolRule = z.object({ allow: z.boolean(), kind: z.enum(["read", "write"]) }).strict();
 
 export const ConfigSchema = z
   .object({

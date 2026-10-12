@@ -1,5 +1,21 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
-import { agentThroughGateway, text } from "./helpers.js";
+import { z } from "zod";
+import { createGateway } from "../src/gateway.js";
+import { Policy } from "../src/policy.js";
+import { agentThroughGateway, inMemoryUpstream, text } from "./helpers.js";
+
+async function agentFor(gateway: ReturnType<typeof createGateway>) {
+  const [agentSide, gatewaySide] = InMemoryTransport.createLinkedPair();
+  await gateway.connect(gatewaySide);
+  const agent = new Client({ name: "agent", version: "1.0.0" });
+  await agent.connect(agentSide);
+  return agent;
+}
 
 const RULES = {
   files__read_file: { allow: true, kind: "read" as const },
@@ -50,5 +66,64 @@ describe("the gateway", () => {
       ["files__delete_file", false],
     ]);
     expect(audit.every((e) => !Number.isNaN(Date.parse(e.at)))).toBe(true);
+  });
+
+  it("refuses an allowed tool that no upstream offers, without asking any upstream to run it", async () => {
+    const { agent, requests, audit } = await agentThroughGateway({
+      ...RULES, files__missing: { allow: true, kind: "read" } });
+    const result = await agent.callTool({ name: "files__missing", arguments: {} });
+    expect(text(result)).toBe(
+      "AgentGuard refused files__missing: no upstream offers a tool of that name");
+    expect(requests).not.toContain("tools/call");
+    expect(audit).toMatchObject([{ tool: "files__missing", allow: false }]);
+  });
+
+  it("forwards an allowed write", async () => {
+    const { agent, files } = await agentThroughGateway(RULES);
+    const result = await agent.callTool({ name: "files__write_file",
+      arguments: { path: "a.txt", text: "hi" } });
+    expect(text(result)).toBe("wrote a.txt");
+    expect(files.calls).toEqual(["write_file a.txt"]);
+  });
+
+  it("returns the upstream's result exactly, structured content and metadata included", async () => {
+    const server = new McpServer({ name: "rich", version: "1.0.0" });
+    const answer = {
+      content: [{ type: "text" as const, text: "42 items" }],
+      structuredContent: { count: 42 },
+      _meta: { source: "inventory" },
+    };
+    server.registerTool("count", { description: "Count", inputSchema: {},
+      outputSchema: { count: z.number() } }, async () => answer);
+    const { upstream } = await inMemoryUpstream("rich", server);
+    const agent = await agentFor(createGateway([upstream],
+      new Policy({ rich__count: { allow: true, kind: "read" } })));
+    expect(await agent.callTool({ name: "rich__count", arguments: {} })).toEqual(answer);
+  });
+
+  it("follows paginated tool lists and keeps same-named tools of two servers apart", async () => {
+    function paged(name: string, pages: string[][]) {
+      const server = new Server({ name, version: "1.0.0" }, { capabilities: { tools: {} } });
+      server.setRequestHandler(ListToolsRequestSchema, async (request) => {
+        const page = Number(request.params?.cursor ?? 0);
+        const tools = (pages[page] ?? []).map((tool) => ({
+          name: tool, description: `${name} ${tool}`, inputSchema: { type: "object" as const } }));
+        return page + 1 < pages.length ? { tools, nextCursor: String(page + 1) } : { tools };
+      });
+      server.setRequestHandler(CallToolRequestSchema, async (request) => ({
+        content: [{ type: "text" as const, text: `${name} ran ${request.params.name}` }] }));
+      return server;
+    }
+    const a = await inMemoryUpstream("alpha", paged("alpha", [["search"], ["fetch"]]));
+    const b = await inMemoryUpstream("beta", paged("beta", [["search"]]));
+    const rules = Object.fromEntries(["alpha__search", "alpha__fetch", "beta__search"]
+      .map((n) => [n, { allow: true, kind: "read" as const }]));
+    const agent = await agentFor(createGateway([a.upstream, b.upstream], new Policy(rules)));
+    expect((await agent.listTools()).tools.map((t) => t.name).sort())
+      .toEqual(["alpha__fetch", "alpha__search", "beta__search"]);
+    expect(text(await agent.callTool({ name: "beta__search", arguments: {} })))
+      .toBe("beta ran search");
+    expect(text(await agent.callTool({ name: "alpha__fetch", arguments: {} })))
+      .toBe("alpha ran fetch");
   });
 });

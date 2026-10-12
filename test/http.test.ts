@@ -1,50 +1,61 @@
+import type { Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { createGateway } from "../src/gateway.js";
 import { Policy } from "../src/policy.js";
-import { serveHttp } from "../src/serve.js";
-import { connect } from "../src/upstream.js";
-import { filesServer, text } from "./helpers.js";
+import { type HttpOptions, serveHttp } from "../src/serve.js";
+import { connect, transportFor } from "../src/upstream.js";
+import { filesServer, inMemoryUpstream, text } from "./helpers.js";
 
-const servers: Array<{ close: () => void }> = [];
-afterEach(() => {
-  for (const s of servers.splice(0)) s.close();
+const open: HttpServer[] = [];
+afterEach(async () => {
+  await Promise.all(open.splice(0).map((s) => new Promise((r) => s.close(r))));
 });
 
-async function start() {
-  const files = filesServer();
-  const [toGateway, toServer] = InMemoryTransport.createLinkedPair();
-  await files.server.connect(toServer);
-  const upstream = await connect("files", toGateway);
-  const policy = new Policy({ files__read_file: { allow: true, kind: "read" } });
-  const http = await serveHttp(() => createGateway([upstream], policy), 0);
-  servers.push(http);
-  return `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
+const READ = { files__read_file: { allow: true, kind: "read" as const } };
+
+async function start(options: HttpOptions = {}) {
+  const { upstream } = await inMemoryUpstream("files", filesServer().server);
+  const http = await serveHttp(() => createGateway([upstream], new Policy(READ)), 0, options);
+  open.push(http);
+  const port = (http.address() as AddressInfo).port;
+  return { url: `http://127.0.0.1:${port}/mcp`, port };
 }
 
 async function agent(url: string) {
+  const transport = new StreamableHTTPClientTransport(new URL(url));
   const client = new Client({ name: "agent", version: "1.0.0" });
-  await client.connect(new StreamableHTTPClientTransport(new URL(url)));
-  return client;
+  await client.connect(transport);
+  return { client, transport };
+}
+
+function initialize(url: string, headers: Record<string, string> = {}) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+      ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+      protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x", version: "1" } } }),
+  });
 }
 
 describe("serving over Streamable HTTP", () => {
-  it("gives each client its own session and applies the policy", async () => {
-    const url = await start();
-    const [one, two] = [await agent(url), await agent(url)];
-    expect((await one.listTools()).tools.map((t) => t.name)).toEqual(["files__read_file"]);
-    expect(text(await two.callTool({ name: "files__read_file", arguments: { path: "b" } })))
+  it("gives each client its own session, and ending one leaves the other working", async () => {
+    const { url } = await start();
+    const one = await agent(url);
+    const two = await agent(url);
+    expect(one.transport.sessionId).toBeTruthy();
+    expect(one.transport.sessionId).not.toBe(two.transport.sessionId);
+    await one.transport.terminateSession();
+    expect(text(await two.client.callTool({ name: "files__read_file", arguments: { path: "b" } })))
       .toBe("contents of b");
-    const denied = await one.callTool({ name: "files__write_file", arguments: { path: "b", text: "x" } });
-    expect(denied.isError).toBe(true);
-    await Promise.all([one.close(), two.close()]);
+    await two.client.close();
   });
 
-  it("refuses requests that are not part of a session", async () => {
-    const url = await start();
+  it("refuses requests that are not part of a session, and other paths", async () => {
+    const { url } = await start();
     const r = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -54,13 +65,60 @@ describe("serving over Streamable HTTP", () => {
     expect((await fetch(url.replace("/mcp", "/other"))).status).toBe(404);
   });
 
+  it("refuses a rebound Host and a foreign Origin, and accepts its own", async () => {
+    const { url, port } = await start();
+    // fetch cannot set Host, so the rebinding case goes through node:http.
+    const { request } = await import("node:http");
+    const rebound = await new Promise<number>((resolve) => {
+      request({ host: "127.0.0.1", port, path: "/mcp", method: "POST",
+        headers: { host: `attacker.example:${port}`, "content-type": "application/json" } },
+      (res) => resolve(res.statusCode ?? 0)).end("{}");
+    });
+    expect(rebound).toBe(403);
+    expect((await initialize(url, { origin: "http://attacker.example" })).status).toBe(403);
+    expect((await initialize(url, { origin: `http://localhost:${port}` })).status).toBe(200);
+  });
+
+  it("accepts an origin it was told to allow", async () => {
+    const { url } = await start({ allowedOrigins: ["https://console.example"] });
+    expect((await initialize(url, { origin: "https://console.example" })).status).toBe(200);
+  });
+
+  it("closes a session left idle", async () => {
+    const { url } = await start({ idleSeconds: 0.1 });
+    const { client } = await agent(url);
+    await new Promise((r) => setTimeout(r, 400));
+    await expect(client.listTools()).rejects.toThrow();
+  });
+
+  it("caps the number of open sessions", async () => {
+    const { url } = await start({ maxSessions: 1 });
+    await agent(url);
+    expect((await initialize(url)).status).toBe(503);
+  });
+
+  it("fails to start, rather than crash, when the port is taken", async () => {
+    const { port } = await start();
+    await expect(serveHttp(() => createGateway([], new Policy({})), port)).rejects.toThrow(/EADDRINUSE/);
+  });
+
   it("listens on this machine only by default", async () => {
-    const files = filesServer();
-    const [toGateway, toServer] = InMemoryTransport.createLinkedPair();
-    await files.server.connect(toServer);
-    const upstream = await connect("files", toGateway);
-    const http = await serveHttp(() => createGateway([upstream], new Policy({})), 0);
-    servers.push(http);
+    const http = await serveHttp(() => createGateway([], new Policy({})), 0);
+    open.push(http);
     expect((http.address() as AddressInfo).address).toBe("127.0.0.1");
+  });
+
+  it("forwards to an upstream that itself speaks Streamable HTTP", async () => {
+    const upstreamHttp = await serveHttp(() => filesServer().server.server, 0);
+    open.push(upstreamHttp);
+    const upstreamUrl = `http://127.0.0.1:${(upstreamHttp.address() as AddressInfo).port}/mcp`;
+    const upstream = await connect("files", transportFor({ url: upstreamUrl }));
+    const http = await serveHttp(() => createGateway([upstream], new Policy(READ)), 0);
+    open.push(http);
+    const { client } = await agent(`http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`);
+    expect(text(await client.callTool({ name: "files__read_file", arguments: { path: "c" } })))
+      .toBe("contents of c");
+    await client.close();
+    await upstream.client.close();
   });
 });
