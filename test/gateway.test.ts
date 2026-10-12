@@ -17,6 +17,14 @@ async function agentFor(gateway: ReturnType<typeof createGateway>) {
   return agent;
 }
 
+async function until(check: () => boolean, ms = 2_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 const RULES = {
   files__read_file: { allow: true, kind: "read" as const },
   files__write_file: { allow: true, kind: "write" as const },
@@ -39,22 +47,25 @@ describe("the gateway", () => {
   });
 
   it("refuses a denied tool without reaching the upstream, and says why", async () => {
-    const { agent, files, audit } = await agentThroughGateway(RULES);
+    const { agent, files, audit, requests } = await agentThroughGateway(RULES);
     const result = await agent.callTool({ name: "files__delete_file", arguments: { path: "a.txt" } });
     expect(result.isError).toBe(true);
     expect(text(result)).toBe("AgentGuard refused files__delete_file: files__delete_file is denied by policy");
     expect(files.calls).toEqual([]);
+    expect(requests).toEqual([]);
     expect(audit).toMatchObject([{ tool: "files__delete_file", allow: false }]);
   });
 
   it("denies a tool with no rule, whether or not it exists", async () => {
-    const { agent, files } = await agentThroughGateway({ files__read_file: RULES.files__read_file });
+    const { agent, files, requests } = await agentThroughGateway({
+      files__read_file: RULES.files__read_file });
     for (const name of ["files__write_file", "files__format_disk", "other__read_file", "read_file"]) {
       const result = await agent.callTool({ name, arguments: { path: "a.txt" } });
       expect(result.isError).toBe(true);
       expect(text(result)).toContain("denied by default");
     }
     expect(files.calls).toEqual([]);
+    expect(requests).toEqual([]);
   });
 
   it("records every decision", async () => {
@@ -122,6 +133,61 @@ describe("the gateway", () => {
     const result = await agent.callTool({ name: "files__read_file", arguments: { path: "a.txt" } });
     expect(text(result)).toBe("contents of a.txt");
     expect(a.requests).not.toContain("tools/list");
+  });
+
+  it("does not forward a call the agent cancelled while the tool list was fetched", async () => {
+    let release = () => {};
+    const listing = new Promise<void>((resolve) => { release = resolve; });
+    let listed = false;
+    const calls: string[] = [];
+    const server = new Server({ name: "slow", version: "1.0.0" }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      listed = true;
+      await listing;
+      return { tools: [{ name: "write", inputSchema: { type: "object" as const } }] };
+    });
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      calls.push(request.params.name);
+      return { content: [] };
+    });
+    const { upstream, requests } = await inMemoryUpstream("slow", server);
+    const audit: AuditEvent[] = [];
+    const agent = await agentFor(createGateway([upstream],
+      new Policy({ slow__write: { allow: true, kind: "write" } }), (e) => audit.push(e)));
+    const controller = new AbortController();
+    const call = agent.callTool({ name: "slow__write", arguments: {} }, undefined,
+      { signal: controller.signal });
+    await until(() => listed);
+    controller.abort();
+    await expect(call).rejects.toThrow();
+    release();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls).toEqual([]);
+    expect(requests).not.toContain("tools/call");
+    expect(audit).toMatchObject([
+      { tool: "slow__write", allow: false, reason: "cancelled by the agent before it was forwarded" }]);
+  });
+
+  it("tells the upstream when the agent cancels a call it is running", async () => {
+    let started = false;
+    let cancelled = false;
+    const server = new McpServer({ name: "slow", version: "1.0.0" });
+    server.registerTool("wait", { description: "Wait", inputSchema: {} }, async (_args, extra) => {
+      started = true;
+      await new Promise<void>((resolve) => extra.signal.addEventListener("abort", () => resolve()));
+      cancelled = true;
+      return { content: [] };
+    });
+    const { upstream } = await inMemoryUpstream("slow", server);
+    const agent = await agentFor(createGateway([upstream],
+      new Policy({ slow__wait: { allow: true, kind: "read" } })));
+    const controller = new AbortController();
+    const call = agent.callTool({ name: "slow__wait", arguments: {} }, undefined,
+      { signal: controller.signal });
+    await until(() => started);
+    controller.abort();
+    await expect(call).rejects.toThrow();
+    await until(() => cancelled);
   });
 
   it("forwards an allowed write", async () => {

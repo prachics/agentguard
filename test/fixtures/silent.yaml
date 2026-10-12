@@ -1,0 +1,3 @@
+servers:
+  silent: {command: node, args: [--import, tsx, test/fixtures/unready-server.ts]}
+tools: {}

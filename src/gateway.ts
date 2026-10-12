@@ -37,10 +37,16 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
     return { tools: tools.filter((t) => policy.decide(t.name).allow) };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<CallToolResult> => {
     const name = request.params.name;
     const record = (decision: { allow: boolean; reason: string }) =>
       audit({ tool: name, allow: decision.allow, reason: decision.reason, at: new Date().toISOString() });
+    // The agent may cancel while the tool list is fetched; a write must not run after that.
+    const cancelled = () => {
+      const stopped = { allow: false, reason: "cancelled by the agent before it was forwarded" };
+      record(stopped);
+      return refusal(name, stopped.reason);
+    };
     const decision = policy.decide(name);
     if (!decision.allow) {
       record(decision);
@@ -49,8 +55,9 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
     // A rule may outlive the tool it names: forward only what the upstream offers now.
     let target: Target | undefined;
     try {
-      target = await resolve(upstreams, name);
+      target = await resolve(upstreams, name, extra.signal);
     } catch (error) {
+      if (extra.signal.aborted) return cancelled();
       const failed = { allow: false, reason: `could not list the upstream's tools: ${message(error)}` };
       record(failed);
       return refusal(name, failed.reason);
@@ -60,11 +67,14 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       record(missing);
       return refusal(name, missing.reason);
     }
+    if (extra.signal.aborted) return cancelled();
     record(decision);
-    const result = await target.upstream.client.callTool({
-      name: target.tool,
-      arguments: request.params.arguments,
-    });
+    // Passing the signal on tells the upstream when the agent cancels a running call.
+    const result = await target.upstream.client.callTool(
+      { name: target.tool, arguments: request.params.arguments },
+      undefined,
+      { signal: extra.signal },
+    );
     return result as CallToolResult;
   });
 
@@ -90,19 +100,21 @@ async function catalog(upstreams: Upstream[]): Promise<Tool[]> {
 /** The upstream tool an exposed name stands for, if its upstream offers it. The
  * upstream is asked on every call, not a cached listing, so a tool it has since
  * removed is not forwarded; an unrelated upstream being down does not matter. */
-async function resolve(upstreams: Upstream[], name: string): Promise<Target | undefined> {
+async function resolve(upstreams: Upstream[], name: string,
+  signal?: AbortSignal): Promise<Target | undefined> {
   const at = name.indexOf(SEPARATOR);
   const upstream = at > 0 ? upstreams.find((u) => u.name === name.slice(0, at)) : undefined;
   if (!upstream) return undefined;
   const tool = name.slice(at + SEPARATOR.length);
-  return (await listAll(upstream)).some((t) => t.name === tool) ? { upstream, tool } : undefined;
+  const tools = await listAll(upstream, signal);
+  return tools.some((t) => t.name === tool) ? { upstream, tool } : undefined;
 }
 
-async function listAll(upstream: Upstream): Promise<Tool[]> {
+async function listAll(upstream: Upstream, signal?: AbortSignal): Promise<Tool[]> {
   const tools: Tool[] = [];
   let cursor: string | undefined;
   do {
-    const page = await upstream.client.listTools(cursor ? { cursor } : {});
+    const page = await upstream.client.listTools(cursor ? { cursor } : {}, { signal });
     tools.push(...page.tools);
     cursor = page.nextCursor;
   } while (cursor);

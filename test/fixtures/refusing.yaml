@@ -1,0 +1,3 @@
+servers:
+  refusing: {command: node, args: [--import, tsx, test/fixtures/unready-server.ts, refuse]}
+tools: {}

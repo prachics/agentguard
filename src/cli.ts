@@ -6,6 +6,7 @@
 import { parseArgs } from "node:util";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { loadConfig } from "./config.js";
 import { createGateway } from "./gateway.js";
 import { Policy } from "./policy.js";
@@ -14,6 +15,7 @@ import { connect, transportFor, type Upstream } from "./upstream.js";
 
 const log = (event: object) => process.stderr.write(`${JSON.stringify(event)}\n`);
 const upstreams: Upstream[] = [];
+const started: Transport[] = [];   // every upstream started, whether or not it connected
 let http: HttpGateway | undefined;
 let stdio: StdioServerTransport | undefined;
 let stopping: Promise<void> | undefined;
@@ -24,7 +26,7 @@ function stop(code: number): Promise<never> {
   stopping ??= (async () => {
     await stdio?.close();
     await http?.close();
-    await Promise.allSettled(upstreams.map((u) => u.client.close()));
+    await Promise.allSettled(started.map((t) => t.close()));
     log({ event: "stopped", code });
   })();
   return stopping.finally(() => process.exit(code)) as Promise<never>;
@@ -37,13 +39,16 @@ const { values } = parseArgs({
   options: { config: { type: "string", default: "agentguard.yaml" }, http: { type: "string" } },
 });
 
-try {
+async function start(): Promise<void> {
   const config = loadConfig(values.config);
   for (const [name, server] of Object.entries(config.servers)) {
+    if (stopping) return;   // shutting down: start nothing more
     const transport = transportFor(server);
+    started.push(transport);
     upstreams.push(await connect(name, transport));
     if (transport instanceof StdioClientTransport) log({ event: "upstream", name, pid: transport.pid });
   }
+  if (stopping) return;
   const policy = new Policy(config.tools);
   const makeGateway = () => createGateway(upstreams, policy, log);
   if (values.http) {
@@ -54,7 +59,11 @@ try {
     process.stdin.on("end", () => void stop(0));
     await makeGateway().connect(stdio);
   }
+}
+
+try {
+  await start();
 } catch (error) {
-  log({ event: "failed", error: String(error) });
+  if (!stopping) log({ event: "failed", error: String(error) });
   await stop(1);
 }

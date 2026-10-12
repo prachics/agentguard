@@ -11,8 +11,19 @@ export interface Upstream {
 }
 
 export function transportFor(server: ServerConfig): Transport {
-  if ("url" in server) return new StreamableHTTPClientTransport(new URL(server.url));
-  return new StdioClientTransport({ command: server.command, args: server.args, env: server.env });
+  if ("url" in server) return closesOnce(new StreamableHTTPClientTransport(new URL(server.url)));
+  return closesOnce(new StdioClientTransport({ command: server.command, args: server.args,
+    env: server.env }));
+}
+
+/** Every close of the transport, the SDK's own included (it closes a client whose
+ * start failed, without waiting), shares one promise: a second close of a stdio
+ * transport returns at once, before the first has stopped the process. */
+export function closesOnce<T extends Transport>(transport: T): T {
+  const close = transport.close.bind(transport);
+  let closing: Promise<void> | undefined;
+  transport.close = () => (closing ??= close());
+  return transport;
 }
 
 export async function connect(name: string, transport: Transport): Promise<Upstream> {

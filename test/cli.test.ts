@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { text } from "./helpers.js";
 
 const CLI = ["--import", "tsx", "src/cli.ts", "--config"];
@@ -14,6 +14,18 @@ function alive(pid: number): boolean {
     return false;
   }
 }
+
+// Every gateway a test starts, and every process it reports, is killed after the
+// test, however the test ended.
+const spawned: Array<{ child: ChildProcess; events: Array<Record<string, unknown>> }> = [];
+afterEach(() => {
+  for (const { child, events } of spawned.splice(0)) {
+    child.kill("SIGKILL");
+    for (const e of events) {
+      if (typeof e.pid === "number" && alive(e.pid)) process.kill(e.pid, "SIGKILL");
+    }
+  }
+});
 
 /** The CLI as a child process, with its stderr JSON lines collected. */
 function gateway(config: string, ...args: string[]): { child: ChildProcess;
@@ -34,6 +46,7 @@ function gateway(config: string, ...args: string[]): { child: ChildProcess;
     }
   });
   const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+  spawned.push({ child, events });
   return { child, events, exited };
 }
 
@@ -43,8 +56,8 @@ function within<T>(promise: Promise<T>, ms: number): Promise<T> {
     setTimeout(() => reject(new Error(`still waiting after ${ms} ms`)), ms))]);
 }
 
-function upstreamPid(events: Array<Record<string, unknown>>): number {
-  return events.find((e) => e.event === "upstream")?.pid as number;
+function pidOf(events: Array<Record<string, unknown>>, event = "upstream"): number {
+  return events.find((e) => e.event === event)?.pid as number;
 }
 
 async function until(check: () => boolean, ms = 15_000): Promise<void> {
@@ -83,7 +96,7 @@ describe("the command line", () => {
   it("stops, and stops its upstream, when the agent closes stdin", async () => {
     const { child, events, exited } = gateway("test/fixtures/stdio.yaml");
     await until(() => events.some((e) => e.event === "upstream"));
-    const pid = events.find((e) => e.event === "upstream")?.pid as number;
+    const pid = pidOf(events);
     expect(alive(pid)).toBe(true);
     child.stdin?.end();
     expect(await exited).toBe(0);
@@ -93,7 +106,7 @@ describe("the command line", () => {
   it("closes the upstreams it started when a later one fails to start", async () => {
     const { events, exited } = gateway("test/fixtures/broken.yaml");
     expect(await exited).toBe(1);
-    const pid = events.find((e) => e.event === "upstream")?.pid as number;
+    const pid = pidOf(events);
     expect(pid).toBeGreaterThan(0);
     expect(events.some((e) => e.event === "failed")).toBe(true);
     await until(() => !alive(pid), 5_000);
@@ -114,28 +127,38 @@ describe("the command line", () => {
     const stream = await fetch(url, { headers: { accept: "text/event-stream",
       "mcp-session-id": session, "mcp-protocol-version": "2025-06-18" } });
     expect(stream.status).toBe(200);
-    const pid = upstreamPid(events);
-    try {
-      child.kill("SIGTERM");
-      expect(await within(exited, 8_000)).toBe(0);
-      expect(alive(pid)).toBe(false);
-    } finally {
-      child.kill("SIGKILL");
-    }
+    const pid = pidOf(events);
+    child.kill("SIGTERM");
+    expect(await within(exited, 8_000)).toBe(0);
+    expect(alive(pid)).toBe(false);
   }, 30_000);
 
   it("finishes stopping its upstreams when a second signal arrives mid-shutdown", async () => {
     const { child, events, exited } = gateway("test/fixtures/stubborn.yaml");
     await until(() => events.some((e) => e.event === "upstream"));
-    const pid = upstreamPid(events);
-    try {
-      child.kill("SIGTERM");
-      await new Promise((r) => setTimeout(r, 300));    // the upstream is still being asked to stop
-      child.kill("SIGTERM");
-      expect(await within(exited, 10_000)).toBe(0);
-      expect(alive(pid)).toBe(false);
-    } finally {
-      if (alive(pid)) process.kill(pid, "SIGKILL");
-    }
+    const pid = pidOf(events);
+    child.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 300));    // the upstream is still being asked to stop
+    child.kill("SIGTERM");
+    expect(await within(exited, 10_000)).toBe(0);
+    expect(alive(pid)).toBe(false);
+  }, 30_000);
+
+  it("stops an upstream that refused to start before exiting", async () => {
+    const { events, exited } = gateway("test/fixtures/refusing.yaml");
+    expect(await within(exited, 10_000)).toBe(1);
+    const pid = pidOf(events, "unready upstream");
+    expect(pid).toBeGreaterThan(0);
+    expect(events.some((e) => e.event === "failed")).toBe(true);
+    expect(alive(pid)).toBe(false);
+  }, 30_000);
+
+  it("stops an upstream that is still starting when a signal arrives", async () => {
+    const { child, events, exited } = gateway("test/fixtures/silent.yaml");
+    await until(() => events.some((e) => e.event === "unready upstream"));
+    const pid = pidOf(events, "unready upstream");
+    child.kill("SIGTERM");
+    expect(await within(exited, 10_000)).toBe(0);
+    expect(alive(pid)).toBe(false);
   }, 30_000);
 });
