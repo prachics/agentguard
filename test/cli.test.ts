@@ -2,6 +2,8 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, it } from "vitest";
+import pg from "pg";
+import { DATABASE_URL, databaseAvailable } from "./db.js";
 import { text } from "./helpers.js";
 
 const CLI = ["--import", "tsx", "src/cli.ts", "--config"];
@@ -127,6 +129,69 @@ describe("the command line", () => {
     expect(String(events.find((e) => e.event === "failed")?.error)).toContain("--http needs a port number");
     expect(events.some((e) => e.event === "unready upstream")).toBe(false);
   }, 30_000);
+
+  it("refuses approvals without a database or an admin API, before starting upstreams", async () => {
+    const run = async (env: Record<string, string>, ...args: string[]) => {
+      const child = spawn("node", [...CLI, "test/fixtures/approvals.yaml", ...args],
+        { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env } });
+      let stderr = "";
+      child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+      spawned.push({ child, events: [] });
+      const code = await within(new Promise<number | null>((r) => child.on("exit", r)), 10_000);
+      return { code, stderr };
+    };
+    const noDb = await run({ AGENTGUARD_DATABASE_URL: "" });
+    expect(noDb.code).toBe(1);
+    expect(noDb.stderr).toContain("need AGENTGUARD_DATABASE_URL");
+    const noAdmin = await run({ AGENTGUARD_DATABASE_URL: "postgresql://x@127.0.0.1:1/x" });
+    expect(noAdmin.stderr).toContain("need --admin");
+    const noKeys = await run({ AGENTGUARD_DATABASE_URL: "postgresql://x@127.0.0.1:1/x", AGENTGUARD_ADMIN_KEYS: "" },
+      "--admin", "0");
+    expect(noKeys.stderr).toContain("--admin needs AGENTGUARD_ADMIN_KEYS");
+    expect(noKeys.stderr).not.toContain('"event":"upstream"');
+  }, 30_000);
+
+  it("holds a write for approval and runs it once an approver approves", async () => {
+    if (!(await databaseAvailable())) return;
+    const schema = `cli_${Math.random().toString(36).slice(2, 10)}`;
+    const admin = new pg.Client({ connectionString: DATABASE_URL });
+    await admin.connect();
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const approver = "p".repeat(24);
+    const stderr: string[] = [];
+    const transport = new StdioClientTransport({
+      command: "node", args: [...CLI, "test/fixtures/approvals.yaml", "--admin", "0", "--role", "writer"],
+      stderr: "pipe",
+      env: { ...process.env as Record<string, string>,
+        AGENTGUARD_DATABASE_URL: `${DATABASE_URL}?options=${encodeURIComponent(`-c search_path=${schema}`)}`,
+        AGENTGUARD_ADMIN_KEYS: `${approver}:alice:approver` },
+    });
+    transport.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
+    const agent = new Client({ name: "agent", version: "1.0.0" });
+    try {
+      await agent.connect(transport);
+      const adminUrl = () => stderr.join("").split("\n").filter((l) => l.startsWith("{"))
+        .map((l) => JSON.parse(l)).find((e) => e.event === "admin")?.url as string | undefined;
+      await until(() => adminUrl() !== undefined);
+      const call = agent.callTool({ name: "files__write_file", arguments: { path: "a.txt", text: "hi" } });
+      let pending: Array<{ id: string }> = [];
+      for (let i = 0; i < 100 && !pending.length; i++) {
+        pending = (await (await fetch(`${adminUrl()}/approvals?status=pending`,
+          { headers: { authorization: `Bearer ${approver}` } })).json()).approvals;
+        if (!pending.length) await new Promise((r) => setTimeout(r, 100));
+      }
+      const approved = await fetch(`${adminUrl()}/approvals/${pending[0]!.id}/approve`,
+        { method: "POST", headers: { authorization: `Bearer ${approver}` } });
+      expect(approved.status).toBe(200);
+      expect(text(await call)).toBe("wrote a.txt");
+      const { rows } = await admin.query(`SELECT allow, reason FROM ${schema}.audit`);
+      expect(rows).toEqual([{ allow: true, reason: "approved by alice" }]);
+    } finally {
+      await agent.close();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.end();
+    }
+  }, 60_000);
 
   it("refuses --role over HTTP, where keys carry roles", async () => {
     const { events, exited } = gateway("test/fixtures/roles.yaml", "--http", "0", "--role", "reader");

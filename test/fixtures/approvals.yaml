@@ -1,0 +1,6 @@
+servers:
+  files: {command: node, args: [--import, tsx, examples/files-server.ts]}
+tools:
+  files__read_file: {allow: true, kind: read}
+  files__write_file: {allow: true, kind: write, approval: true}
+approvals: {timeout_seconds: 20}

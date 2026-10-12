@@ -4,9 +4,9 @@ A gateway between an AI agent and its MCP tools. The agent connects to AgentGuar
 as if it were one MCP server; AgentGuard connects to the real ones, and every tool
 call is checked against a policy before it reaches them.
 
-**Status:** the proxy, per-tool rules, roles, argument constraints and rate limits
-are done; human approval for writes with an audit log in Postgres, and a
-prompt-injection test suite are in progress.
+**Status:** the proxy, per-tool rules, roles, argument constraints, rate limits,
+human approval for writes and the audit log in Postgres are done; a
+prompt-injection test suite is in progress.
 
 ## Try it
 
@@ -81,9 +81,48 @@ tools:
   server's own Host header and, if it has an Origin, an allowed one, which stops DNS
   rebinding and cross-site calls.
 
+## Approvals and the audit log
+
+```yaml
+tools:
+  files__write_file: {allow: true, kind: write, approval: true}
+approvals: {timeout_seconds: 55}
+```
+
+```bash
+docker compose up -d                          # Postgres on 127.0.0.1:5435
+export AGENTGUARD_DATABASE_URL=postgresql://agentguard:agentguard_dev_password@127.0.0.1:5435/agentguard
+export AGENTGUARD_ADMIN_KEYS=<secret>:alice:approver
+npx tsx src/cli.ts --config agentguard.yaml --admin 3334
+curl -H "Authorization: Bearer <secret>" http://127.0.0.1:3334/admin/approvals?status=pending
+curl -X POST -H "Authorization: Bearer <secret>" http://127.0.0.1:3334/admin/approvals/<id>/approve
+```
+
+- A call to a tool whose rule says `approval: true` passes every other check first,
+  then waits as a pending approval (the tool, the caller, the role and the arguments)
+  until an approver approves or denies it on the admin API, or the timeout passes.
+  Approved, it is forwarded (the allowance is used then); denied, the agent is told
+  who denied it and why; a call the agent cancels cancels its approval. An approval
+  is decided once: the decision is a conditional update, so a second one gets 409,
+  and it reaches the waiting call through Postgres `LISTEN`/`NOTIFY`.
+- The admin API listens on 127.0.0.1 with the MCP endpoint's Host check, refuses any
+  request with an Origin, and takes keys from `AGENTGUARD_ADMIN_KEYS`
+  (`secret:name:role`): approvers decide, auditors only read. The approver's name is
+  what the audit log and the agent see.
+- With a database, every decision is also written to the `audit` table, which
+  triggers keep append-only (no UPDATE, DELETE or TRUNCATE). A call is forwarded only
+  after its allow is written; if the write fails, the call is refused.
+- MCP clients give up on a request after their own timeout (60 s by default in the
+  TypeScript SDK), so the approval timeout should be shorter, or the agent's longer.
+  Progress notifications that would keep a waiting request alive are not sent yet.
+
 ## Tests
 
 ```bash
-npm test          # in-memory upstreams, Streamable HTTP, and the CLI end to end over stdio
+docker compose up -d   # the approval and audit tests use Postgres, each in a schema of its own
+npm test               # in-memory upstreams, Streamable HTTP, Postgres, the CLI end to end
 npm run typecheck
 ```
+
+Without Postgres the database tests are skipped; `AGENTGUARD_REQUIRE_DB=1` makes
+that a failure.

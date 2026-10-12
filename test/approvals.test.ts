@@ -1,0 +1,164 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { serveAdmin } from "../src/admin.js";
+import type { Rule } from "../src/config.js";
+import { Keys } from "../src/keys.js";
+import type { Store } from "../src/store.js";
+import { databaseAvailable, freshStore } from "./db.js";
+import { agentThroughGateway, text } from "./helpers.js";
+
+const available = await databaseAvailable();
+const dbIt = available ? it : it.skip;
+
+let store: Store;
+let drop: () => Promise<void>;
+beforeEach(async () => {
+  if (!available) return;
+  ({ store, drop } = await freshStore());
+});
+afterEach(async () => {
+  if (available) await drop();
+});
+
+const RULES: Record<string, Rule> = {
+  files__write_file: { allow: true, kind: "write", approval: true },
+  files__read_file: { allow: true, kind: "read" },
+};
+const WRITE = { name: "files__write_file", arguments: { path: "notes/a", text: "hi" } };
+
+/** Wait for the call to show up as pending, then decide it. */
+async function decideWhenAsked(decision: "approved" | "denied", by: string, note?: string) {
+  for (let i = 0; i < 200; i++) {
+    const [pending] = await store.approvals("pending");
+    if (pending) return store.decide(pending.id, decision, by, note);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error("no approval was asked for");
+}
+
+describe("approvals", () => {
+  dbIt("holds a write until an approver approves it, then forwards it once", async () => {
+    const { agent, files, audit } = await agentThroughGateway(RULES, { name: "ci", role: "writer" }, undefined,
+      { store, timeoutMs: 5_000 });
+    const call = agent.callTool(WRITE);
+    const decided = await decideWhenAsked("approved", "alice");
+    const result = await call;
+    expect(result.isError ?? false).toBe(false);
+    expect(files.calls).toEqual(['write_file notes/a "hi"']);
+    expect(audit).toMatchObject([{ tool: "files__write_file", caller: "ci", allow: true,
+      reason: "approved by alice", approval: decided!.id }]);
+    const [asked] = await store.approvals();
+    expect(asked).toMatchObject({ caller: "ci", role: "writer", arguments: { path: "notes/a", text: "hi" } });
+  });
+
+  dbIt("refuses a denied write with the approver's reason, without calling the tool", async () => {
+    const { agent, files, audit } = await agentThroughGateway(RULES, { name: "ci" }, undefined,
+      { store, timeoutMs: 5_000 });
+    const call = agent.callTool(WRITE);
+    await decideWhenAsked("denied", "bob", "not on a Friday");
+    expect(text(await call)).toBe("AgentGuard refused files__write_file: denied by bob: not on a Friday");
+    expect(files.calls).toEqual([]);
+    expect(audit).toMatchObject([{ allow: false, reason: "denied by bob: not on a Friday" }]);
+  });
+
+  dbIt("refuses a write nobody decides in time", async () => {
+    const { agent, files } = await agentThroughGateway(RULES, { name: "ci" }, undefined,
+      { store, timeoutMs: 200 });
+    expect(text(await agent.callTool(WRITE))).toBe(
+      "AgentGuard refused files__write_file: no approver decided within 0.2 s");
+    expect(files.calls).toEqual([]);
+    expect((await store.approvals())[0]?.status).toBe("expired");
+  });
+
+  dbIt("cancels the approval when the agent cancels its call", async () => {
+    const { agent, files } = await agentThroughGateway(RULES, { name: "ci" }, undefined,
+      { store, timeoutMs: 5_000 });
+    const controller = new AbortController();
+    const call = agent.callTool(WRITE, undefined, { signal: controller.signal });
+    for (let i = 0; i < 200 && !(await store.approvals("pending")).length; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    controller.abort();
+    await expect(call).rejects.toThrow();
+    for (let i = 0; i < 200 && (await store.approvals("pending")).length; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect((await store.approvals())[0]?.status).toBe("cancelled");
+    expect(files.calls).toEqual([]);
+  });
+
+  dbIt("refuses a write that needs approval when approvals are not set up", async () => {
+    const { agent, files } = await agentThroughGateway(RULES, { name: "ci" });
+    expect(text(await agent.callTool(WRITE))).toContain("needs an approval, and approvals are not set up");
+    expect(files.calls).toEqual([]);
+  });
+
+  dbIt("lets reads through without asking anyone", async () => {
+    const { agent } = await agentThroughGateway(RULES, { name: "ci" }, undefined, { store, timeoutMs: 5_000 });
+    expect(text(await agent.callTool({ name: "files__read_file", arguments: { path: "a" } })))
+      .toBe("contents of a");
+    expect(await store.approvals()).toEqual([]);
+  });
+});
+
+describe("the admin API", () => {
+  const APPROVER = "p".repeat(24);
+  const AUDITOR = "q".repeat(24);
+  const keys = Keys.parse(`${APPROVER}:alice:approver,${AUDITOR}:carol:auditor`);
+
+  async function admin() {
+    const server = await serveAdmin(store, keys, 0);
+    const base = `http://127.0.0.1:${server.port}/admin`;
+    const call = (path: string, key?: string, init: RequestInit = {}) => fetch(`${base}${path}`, {
+      ...init, headers: { ...(key ? { authorization: `Bearer ${key}` } : {}), ...(init.headers ?? {}) } });
+    return { server, call };
+  }
+
+  dbIt("lets an approver decide, once, and an auditor only read", async () => {
+    const { server, call } = await admin();
+    try {
+      const asked = await store.requestApproval({ tool: "files__write_file", caller: "ci", arguments: {} });
+      expect((await call("/approvals?status=pending")).status).toBe(401);
+      const listed = await (await call("/approvals?status=pending", AUDITOR)).json();
+      expect(listed.approvals.map((a: { id: string }) => a.id)).toEqual([asked.id]);
+      expect((await call(`/approvals/${asked.id}/approve`, AUDITOR, { method: "POST" })).status).toBe(403);
+      const approved = await call(`/approvals/${asked.id}/deny`, APPROVER, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ note: "no" }) });
+      expect(approved.status).toBe(200);
+      expect((await approved.json()).approval).toMatchObject({ status: "denied", decided_by: "alice", note: "no" });
+      expect((await call(`/approvals/${asked.id}/approve`, APPROVER, { method: "POST" })).status).toBe(409);
+      expect((await call(`/approvals/${"0".repeat(8)}-0000-0000-0000-${"0".repeat(12)}/approve`, APPROVER,
+        { method: "POST" })).status).toBe(404);
+    } finally {
+      await server.close();
+    }
+  });
+
+  dbIt("shows the audit log to its readers", async () => {
+    const { server, call } = await admin();
+    try {
+      await store.recordAudit({ tool: "files__read_file", caller: "ci", allow: true, reason: "allowed",
+        at: new Date().toISOString() });
+      const { audit } = await (await call("/audit?limit=10", AUDITOR)).json();
+      expect(audit).toMatchObject([{ tool: "files__read_file", caller: "ci", allow: true }]);
+      expect((await call("/audit?limit=0", AUDITOR)).status).toBe(400);
+    } finally {
+      await server.close();
+    }
+  });
+
+  dbIt("refuses requests from a browser page or for another host", async () => {
+    const { server, call } = await admin();
+    try {
+      expect((await call("/audit", AUDITOR, { headers: { origin: "http://attacker.example" } })).status).toBe(403);
+      const { request } = await import("node:http");
+      const status = await new Promise<number>((resolve) => {
+        request({ host: "127.0.0.1", port: server.port, path: "/admin/audit",
+          headers: { host: "attacker.example", authorization: `Bearer ${AUDITOR}` } },
+        (res) => resolve(res.statusCode ?? 0)).end();
+      });
+      expect(status).toBe(403);
+    } finally {
+      await server.close();
+    }
+  });
+});

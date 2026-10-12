@@ -69,6 +69,10 @@ export class Policy {
     return { allow: true, reason: `${tool} is allowed (${rule.kind})` };
   }
 
+  needsApproval(tool: string): boolean {
+    return this.rules[tool]?.approval === true;
+  }
+
   /** Take one call from the caller's allowance for the tool, if it has a rate limit. */
   admit(tool: string, caller: Caller): Decision {
     const rate = this.rules[tool]?.rate;

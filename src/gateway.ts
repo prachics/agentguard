@@ -14,6 +14,7 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Caller, Policy } from "./policy.js";
+import type { Approval, Store } from "./store.js";
 import type { Upstream } from "./upstream.js";
 
 export const SEPARATOR = "__";
@@ -25,14 +26,23 @@ export interface AuditEvent {
   allow: boolean;
   reason: string;
   at: string;
+  /** The approval the decision was made on, for tools that need one. */
+  approval?: string;
 }
 
-export type Audit = (event: AuditEvent) => void;
+/** Writes a decision down. A call is forwarded only once its decision is written. */
+export type Audit = (event: AuditEvent) => unknown;
+
+/** Approvals for the tools whose rules ask for one. */
+export interface Approvals {
+  store: Store;
+  timeoutMs: number;
+}
 
 /** One gateway per agent connection, for one caller: what it lists and allows
  * depends on who is asking. */
 export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audit = () => {},
-  caller: Caller = { name: "local" }): Server {
+  caller: Caller = { name: "local" }, approvals?: Approvals): Server {
   const server = new Server(
     { name: "agentguard", version: "0.1.0" },
     { capabilities: { tools: {} } },
@@ -45,43 +55,58 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<CallToolResult> => {
     const name = request.params.name;
-    const record = (decision: { allow: boolean; reason: string }) =>
+    const write = (allow: boolean, reason: string, approval?: string) =>
       audit({ tool: name, caller: caller.name, ...(caller.role ? { role: caller.role } : {}),
-        allow: decision.allow, reason: decision.reason, at: new Date().toISOString() });
-    // The agent may cancel while the tool list is fetched; a write must not run after that.
-    const cancelled = () => {
-      const stopped = { allow: false, reason: "cancelled by the agent before it was forwarded" };
-      record(stopped);
-      return refusal(name, stopped.reason);
+        allow, reason, at: new Date().toISOString(), ...(approval ? { approval } : {}) });
+    const refuse = async (reason: string, approval?: string): Promise<CallToolResult> => {
+      try {
+        await write(false, reason, approval);
+      } catch {
+        // Refused either way; a refusal is not held back by the audit log.
+      }
+      return refusal(name, reason);
     };
+    // The agent may cancel while the tool list is fetched; a write must not run after that.
+    const cancelled = () => refuse("cancelled by the agent before it was forwarded");
+
     const decision = policy.decide(name, request.params.arguments, caller);
-    if (!decision.allow) {
-      record(decision);
-      return refusal(name, decision.reason);
-    }
+    if (!decision.allow) return refuse(decision.reason);
     // A rule may outlive the tool it names: forward only what the upstream offers now.
     let target: Target | undefined;
     try {
       target = await resolve(upstreams, name, extra.signal);
     } catch (error) {
       if (extra.signal.aborted) return cancelled();
-      const failed = { allow: false, reason: `could not list the upstream's tools: ${message(error)}` };
-      record(failed);
-      return refusal(name, failed.reason);
+      return refuse(`could not list the upstream's tools: ${message(error)}`);
     }
-    if (!target) {
-      const missing = { allow: false, reason: "no upstream offers a tool of that name" };
-      record(missing);
-      return refusal(name, missing.reason);
-    }
+    if (!target) return refuse("no upstream offers a tool of that name");
     if (extra.signal.aborted) return cancelled();
+
+    let reason = decision.reason;
+    let approval: string | undefined;
+    if (policy.needsApproval(name)) {
+      if (!approvals) return refuse(`${name} needs an approval, and approvals are not set up`);
+      let decided: Approval;
+      try {
+        const asked = await approvals.store.requestApproval({ tool: name, caller: caller.name,
+          ...(caller.role ? { role: caller.role } : {}), arguments: request.params.arguments ?? {} });
+        approval = asked.id;
+        decided = await approvals.store.waitForDecision(asked.id, approvals.timeoutMs, extra.signal);
+      } catch (error) {
+        return refuse(`approvals are unavailable: ${message(error)}`, approval);
+      }
+      if (decided.status !== "approved") return refuse(unapproved(decided, approvals.timeoutMs), approval);
+      if (extra.signal.aborted) return refuse("cancelled by the agent after it was approved", approval);
+      reason = `approved by ${decided.decided_by}`;
+    }
     // Last, so that only calls about to be forwarded use up the allowance.
     const admitted = policy.admit(name, caller);
-    if (!admitted.allow) {
-      record(admitted);
-      return refusal(name, admitted.reason);
+    if (!admitted.allow) return refuse(admitted.reason, approval);
+    try {
+      await write(true, reason, approval);
+    } catch (error) {
+      return refusal(name, `the decision could not be written to the audit log: ${message(error)}`);
     }
-    record(decision);
     // Passing the signal on tells the upstream when the agent cancels a running call.
     const result = await target.upstream.client.callTool(
       { name: target.tool, arguments: request.params.arguments },
@@ -92,6 +117,17 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
   });
 
   return server;
+}
+
+function unapproved(decided: Approval, timeoutMs: number): string {
+  switch (decided.status) {
+    case "denied":
+      return `denied by ${decided.decided_by}${decided.note ? `: ${decided.note}` : ""}`;
+    case "expired":
+      return `no approver decided within ${timeoutMs / 1000} s`;
+    default:
+      return "cancelled by the agent while it waited for approval";
+  }
 }
 
 interface Target {

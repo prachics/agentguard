@@ -9,16 +9,20 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { loadConfig } from "./config.js";
-import { createGateway } from "./gateway.js";
+import { type AdminServer, serveAdmin } from "./admin.js";
+import { type AuditEvent, createGateway } from "./gateway.js";
 import { Policy } from "./policy.js";
 import { Keys } from "./keys.js";
 import { type HttpGateway, serveHttp } from "./serve.js";
+import { Store } from "./store.js";
 import { connect, transportFor, type Upstream } from "./upstream.js";
 
 const log = (event: object) => process.stderr.write(`${JSON.stringify(event)}\n`);
 const upstreams: Upstream[] = [];
 const started: Transport[] = [];   // every upstream started, whether or not it connected
 let http: HttpGateway | undefined;
+let admin: AdminServer | undefined;
+let store: Store | undefined;
 let stdio: StdioServerTransport | undefined;
 let stopping: Promise<void> | undefined;
 
@@ -28,7 +32,9 @@ function stop(code: number): Promise<never> {
   stopping ??= (async () => {
     await stdio?.close();
     await http?.close();
+    await admin?.close();
     await Promise.allSettled(started.map((t) => t.close()));
+    await store?.close().catch(() => {});
     log({ event: "stopped", code });
   })();
   return stopping.finally(() => process.exit(code)) as Promise<never>;
@@ -42,6 +48,7 @@ const { values } = parseArgs({
     config: { type: "string", default: "agentguard.yaml" },
     http: { type: "string" },
     role: { type: "string" },   // the stdio caller's role; HTTP callers get theirs from their key
+    admin: { type: "string" },  // the admin API's port: approvals and the audit log
   },
 });
 
@@ -68,6 +75,24 @@ async function start(): Promise<void> {
     const spec = process.env.AGENTGUARD_KEYS;
     keys = spec ? Keys.parse(spec) : undefined;
   }
+  const adminPort = Number(values.admin);
+  if (values.admin !== undefined && !(/^\d+$/.test(values.admin) && adminPort <= 65535)) {
+    throw new Error(`--admin needs a port number, not ${JSON.stringify(values.admin)}`);
+  }
+  const adminKeys = process.env.AGENTGUARD_ADMIN_KEYS ? Keys.parse(process.env.AGENTGUARD_ADMIN_KEYS) : undefined;
+  if (values.admin !== undefined && !adminKeys) throw new Error("--admin needs AGENTGUARD_ADMIN_KEYS");
+  const databaseUrl = process.env.AGENTGUARD_DATABASE_URL;
+  const needsApproval = Object.values(config.tools).some((rule) => rule.approval);
+  if ((needsApproval || values.admin !== undefined) && !databaseUrl) {
+    throw new Error("approvals and the admin API need AGENTGUARD_DATABASE_URL");
+  }
+  if (needsApproval && values.admin === undefined) {
+    throw new Error("rules that need an approval need --admin, where approvers decide them");
+  }
+  if (databaseUrl) {
+    store = Store.connect(databaseUrl);
+    await store.open();
+  }
   for (const [name, server] of Object.entries(config.servers)) {
     if (stopping) return;   // shutting down: start nothing more
     const transport = transportFor(server);
@@ -76,14 +101,25 @@ async function start(): Promise<void> {
     if (transport instanceof StdioClientTransport) log({ event: "upstream", name, pid: transport.pid });
   }
   if (stopping) return;
+  // Every decision goes to stderr and, with a database, to the audit table.
+  const audit = async (event: AuditEvent) => {
+    log(event);
+    await store?.recordAudit(event);
+  };
+  const approvals = store ? { store, timeoutMs: config.approvals.timeout_seconds * 1000 } : undefined;
+  if (store && adminKeys) {
+    admin = await serveAdmin(store, adminKeys, adminPort);
+    log({ event: "admin", url: `http://127.0.0.1:${admin.port}/admin` });
+  }
   if (overHttp) {
     if (!keys) log({ event: "warning", message: "AGENTGUARD_KEYS is not set: HTTP callers are anonymous" });
-    http = await serveHttp((caller) => createGateway(upstreams, policy, log, caller), port, { keys });
+    http = await serveHttp((caller) => createGateway(upstreams, policy, audit, caller, approvals), port,
+      { keys });
     log({ event: "listening", url: `http://127.0.0.1:${http.port}/mcp` });
   } else {
     stdio = new StdioServerTransport(input, process.stdout);
     const caller = { name: "stdio", ...(values.role ? { role: values.role } : {}) };
-    await createGateway(upstreams, policy, log, caller).connect(stdio);
+    await createGateway(upstreams, policy, audit, caller, approvals).connect(stdio);
   }
 }
 

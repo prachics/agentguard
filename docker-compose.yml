@@ -1,0 +1,16 @@
+# AgentGuard - local Postgres for approvals and the audit log: `docker compose up -d`.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: agentguard-postgres
+    environment:
+      POSTGRES_USER: agentguard
+      POSTGRES_PASSWORD: agentguard_dev_password
+      POSTGRES_DB: agentguard
+    ports:
+      - "127.0.0.1:5435:5432"   # this machine only
+    volumes:
+      - agentguard-data:/var/lib/postgresql/data
+
+volumes:
+  agentguard-data:

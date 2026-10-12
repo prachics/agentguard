@@ -35,6 +35,8 @@ const ToolRule = z
     // A JSON Schema the call's arguments must satisfy.
     args: z.record(z.unknown()).optional(),
     rate: Rate.optional(),
+    // Held until a named approver approves or denies it (needs the database).
+    approval: z.boolean().optional(),
   })
   .strict()
   .superRefine((rule, ctx) => {
@@ -52,6 +54,14 @@ export const ConfigSchema = z
     // Server names prefix tool names (`files__read_file`), so they are kept simple.
     servers: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), z.union([StdioServer, HttpServer])),
     tools: z.record(z.string(), ToolRule).default({}),
+    approvals: z
+      .object({
+        // How long a held call waits for a decision. MCP clients give up on a request
+        // after their own timeout (60 s by default in the TypeScript SDK).
+        timeout_seconds: z.number().positive().max(3600).default(55),
+      })
+      .strict()
+      .default({}),
   })
   .strict();
 
