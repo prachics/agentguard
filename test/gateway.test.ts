@@ -2,7 +2,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListToolsRequestSchema,
+  McpError,
+} from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { type AuditEvent, createGateway, MAX_PAGES } from "../src/gateway.js";
@@ -263,6 +268,23 @@ describe("the gateway", () => {
     const agent = await agentFor(createGateway([upstream],
       new Policy({ rich__count: { allow: true, kind: "read" } })));
     expect(await agent.callTool({ name: "rich__count", arguments: {} })).toEqual(answer);
+  });
+
+  it("passes on an upstream's tool error, and fails a call whose upstream errs", async () => {
+    const server = new Server({ name: "faulty", version: "1.0.0" }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ["soft", "hard"]
+      .map((name) => ({ name, inputSchema: { type: "object" as const } })) }));
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      if (request.params.name === "hard") throw new McpError(ErrorCode.InternalError, "disk on fire");
+      return { content: [{ type: "text" as const, text: "no such file" }], isError: true };
+    });
+    const { upstream } = await inMemoryUpstream("faulty", server);
+    const rules = { faulty__soft: { allow: true, kind: "read" as const },
+      faulty__hard: { allow: true, kind: "read" as const } };
+    const agent = await agentFor(createGateway([upstream], new Policy(rules)));
+    expect(await agent.callTool({ name: "faulty__soft", arguments: {} })).toEqual(
+      { content: [{ type: "text", text: "no such file" }], isError: true });
+    await expect(agent.callTool({ name: "faulty__hard", arguments: {} })).rejects.toThrow("disk on fire");
   });
 
   it("follows paginated tool lists and keeps same-named tools of two servers apart", async () => {

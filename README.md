@@ -10,6 +10,8 @@ prompt-injection test suite are in progress.
 
 ## Try it
 
+Needs Node.js 22 or later.
+
 ```bash
 npm install
 npx tsx src/cli.ts --config examples/agentguard.yaml             # over stdio
