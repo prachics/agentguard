@@ -1,7 +1,7 @@
 /** An upstream MCP server and a gateway wired together in memory. */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Rule } from "../src/config.js";
 import { type AuditEvent, createGateway } from "../src/gateway.js";
@@ -11,28 +11,29 @@ import { connect } from "../src/upstream.js";
 export interface Files {
   server: McpServer;
   calls: string[];
+  tools: { read_file: RegisteredTool; write_file: RegisteredTool; delete_file: RegisteredTool };
 }
 
 /** A file-system-like upstream: one read tool, two write tools. */
 export function filesServer(): Files {
   const calls: string[] = [];
   const server = new McpServer({ name: "files", version: "1.0.0" });
-  server.registerTool("read_file", { description: "Read a file",
+  const read_file = server.registerTool("read_file", { description: "Read a file",
     inputSchema: { path: z.string() } }, async ({ path }) => {
     calls.push(`read_file ${path}`);
     return { content: [{ type: "text", text: `contents of ${path}` }] };
   });
-  server.registerTool("write_file", { description: "Write a file",
-    inputSchema: { path: z.string(), text: z.string() } }, async ({ path }) => {
-    calls.push(`write_file ${path}`);
+  const write_file = server.registerTool("write_file", { description: "Write a file",
+    inputSchema: { path: z.string(), text: z.string() } }, async ({ path, text }) => {
+    calls.push(`write_file ${path} ${JSON.stringify(text)}`);
     return { content: [{ type: "text", text: `wrote ${path}` }] };
   });
-  server.registerTool("delete_file", { description: "Delete a file",
+  const delete_file = server.registerTool("delete_file", { description: "Delete a file",
     inputSchema: { path: z.string() } }, async ({ path }) => {
     calls.push(`delete_file ${path}`);
     return { content: [{ type: "text", text: `deleted ${path}` }] };
   });
-  return { server, calls };
+  return { server, calls, tools: { read_file, write_file, delete_file } };
 }
 
 /** An upstream reachable in memory, with every request it receives counted. */

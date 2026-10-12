@@ -33,12 +33,15 @@ tools:
 - Upstream tools are offered as `<server>__<tool>`; the agent sees only those the
   policy allows.
 - A tool without a rule is denied. A denied call gets a tool error saying AgentGuard
-  refused it and why, and the upstream is never contacted. An allowed call is checked
-  against the tools the upstreams actually offer before it is forwarded, so a rule
-  that outlived its tool cannot send an unknown name upstream.
-- Every decision is written to stderr as a JSON line (stdout carries the stdio
-  protocol). The gateway stops when the agent closes stdin, or on SIGINT/SIGTERM, and
-  stops its upstream servers with it.
+  refused it and why, and the upstream is never contacted. Before an allowed call is
+  forwarded, the server it names is asked for its tools (on every call, not from a
+  cache), so a rule that outlived its tool, or a tool removed since the agent listed
+  it, never reaches the upstream. If that server cannot list its tools, the call is
+  refused.
+- Every decision, refusals included, is written to stderr as a JSON line (stdout
+  carries the stdio protocol). The gateway stops when the agent closes stdin, or on
+  SIGINT/SIGTERM, and stops its upstream servers with it; over HTTP it ends open
+  sessions first, so a client holding an event stream cannot keep it running.
 - Over HTTP each client gets its own session; idle sessions are closed (30 minutes by
   default) and their number is capped. The server listens on 127.0.0.1, since there
   is no caller authentication yet, and that alone does not keep browsers out: a

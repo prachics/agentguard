@@ -31,12 +31,10 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
     { name: "agentguard", version: "0.1.0" },
     { capabilities: { tools: {} } },
   );
-  const catalog = new Catalog(upstreams);
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const tools = await catalog.refresh();
-    return { tools: [...tools.values()].filter((t) => policy.decide(t.exposed.name).allow)
-      .map((t) => t.exposed) };
+    const tools = await catalog(upstreams);
+    return { tools: tools.filter((t) => policy.decide(t.name).allow) };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
@@ -48,8 +46,15 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       record(decision);
       return refusal(name, decision.reason);
     }
-    // A rule may outlive the tool it names: forward only what an upstream offers.
-    const target = await catalog.find(name);
+    // A rule may outlive the tool it names: forward only what the upstream offers now.
+    let target: Target | undefined;
+    try {
+      target = await resolve(upstreams, name);
+    } catch (error) {
+      const failed = { allow: false, reason: `could not list the upstream's tools: ${message(error)}` };
+      record(failed);
+      return refusal(name, failed.reason);
+    }
     if (!target) {
       const missing = { allow: false, reason: "no upstream offers a tool of that name" };
       record(missing);
@@ -66,38 +71,31 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
   return server;
 }
 
-interface Entry {
+interface Target {
   upstream: Upstream;
   tool: string;
-  exposed: Tool;
 }
 
-/** The tools the upstreams offer, by exposed name. Refreshed on every listing, and
- * once more when a call names a tool it does not know (the upstream may have added
- * it since). */
-class Catalog {
-  private tools = new Map<string, Entry>();
-  private loaded = false;
-
-  constructor(private readonly upstreams: Upstream[]) {}
-
-  async refresh(): Promise<Map<string, Entry>> {
-    const tools = new Map<string, Entry>();
-    for (const upstream of this.upstreams) {
-      for (const tool of await listAll(upstream)) {
-        const name = `${upstream.name}${SEPARATOR}${tool.name}`;
-        tools.set(name, { upstream, tool: tool.name, exposed: { ...tool, name } });
-      }
+/** Every tool the upstreams offer, under its exposed name. */
+async function catalog(upstreams: Upstream[]): Promise<Tool[]> {
+  const tools: Tool[] = [];
+  for (const upstream of upstreams) {
+    for (const tool of await listAll(upstream)) {
+      tools.push({ ...tool, name: `${upstream.name}${SEPARATOR}${tool.name}` });
     }
-    this.tools = tools;
-    this.loaded = true;
-    return tools;
   }
+  return tools;
+}
 
-  async find(name: string): Promise<Entry | undefined> {
-    if (!this.loaded || !this.tools.has(name)) await this.refresh();
-    return this.tools.get(name);
-  }
+/** The upstream tool an exposed name stands for, if its upstream offers it. The
+ * upstream is asked on every call, not a cached listing, so a tool it has since
+ * removed is not forwarded; an unrelated upstream being down does not matter. */
+async function resolve(upstreams: Upstream[], name: string): Promise<Target | undefined> {
+  const at = name.indexOf(SEPARATOR);
+  const upstream = at > 0 ? upstreams.find((u) => u.name === name.slice(0, at)) : undefined;
+  if (!upstream) return undefined;
+  const tool = name.slice(at + SEPARATOR.length);
+  return (await listAll(upstream)).some((t) => t.name === tool) ? { upstream, tool } : undefined;
 }
 
 async function listAll(upstream: Upstream): Promise<Tool[]> {
@@ -109,6 +107,10 @@ async function listAll(upstream: Upstream): Promise<Tool[]> {
     cursor = page.nextCursor;
   } while (cursor);
   return tools;
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function refusal(tool: string, reason: string): CallToolResult {

@@ -5,9 +5,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { createGateway } from "../src/gateway.js";
+import { type AuditEvent, createGateway } from "../src/gateway.js";
 import { Policy } from "../src/policy.js";
-import { agentThroughGateway, inMemoryUpstream, text } from "./helpers.js";
+import { agentThroughGateway, filesServer, inMemoryUpstream, text } from "./helpers.js";
 
 async function agentFor(gateway: ReturnType<typeof createGateway>) {
   const [agentSide, gatewaySide] = InMemoryTransport.createLinkedPair();
@@ -78,12 +78,58 @@ describe("the gateway", () => {
     expect(audit).toMatchObject([{ tool: "files__missing", allow: false }]);
   });
 
+  it("does not forward a tool the upstream removed after it was listed", async () => {
+    const { agent, files, requests, audit } = await agentThroughGateway(RULES);
+    expect((await agent.listTools()).tools.map((t) => t.name)).toContain("files__read_file");
+    files.tools.read_file.remove();
+    const result = await agent.callTool({ name: "files__read_file", arguments: { path: "a.txt" } });
+    expect(text(result)).toBe(
+      "AgentGuard refused files__read_file: no upstream offers a tool of that name");
+    expect(requests).not.toContain("tools/call");
+    expect(files.calls).toEqual([]);
+    expect(audit).toMatchObject([{ tool: "files__read_file", allow: false }]);
+  });
+
+  it("refuses, and records, a call whose upstream cannot list its tools", async () => {
+    const server = new Server({ name: "flaky", version: "1.0.0" }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      throw new Error("listing is down");
+    });
+    server.setRequestHandler(CallToolRequestSchema, async () => ({ content: [] }));
+    const { upstream, requests } = await inMemoryUpstream("flaky", server);
+    const audit: AuditEvent[] = [];
+    const agent = await agentFor(createGateway([upstream],
+      new Policy({ flaky__run: { allow: true, kind: "read" } }), (e) => audit.push(e)));
+    const result = await agent.callTool({ name: "flaky__run", arguments: {} });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("could not list the upstream's tools: ");
+    expect(text(result)).toContain("listing is down");
+    expect(requests).not.toContain("tools/call");
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ tool: "flaky__run", allow: false });
+    expect(audit[0]?.reason).toContain("listing is down");
+  });
+
+  it("calls one upstream while another cannot list its tools", async () => {
+    const down = new Server({ name: "down", version: "1.0.0" }, { capabilities: { tools: {} } });
+    down.setRequestHandler(ListToolsRequestSchema, async () => {
+      throw new Error("listing is down");
+    });
+    const files = filesServer();
+    const a = await inMemoryUpstream("down", down);
+    const b = await inMemoryUpstream("files", files.server);
+    const agent = await agentFor(createGateway([a.upstream, b.upstream], new Policy(RULES)));
+    const result = await agent.callTool({ name: "files__read_file", arguments: { path: "a.txt" } });
+    expect(text(result)).toBe("contents of a.txt");
+    expect(a.requests).not.toContain("tools/list");
+  });
+
   it("forwards an allowed write", async () => {
     const { agent, files } = await agentThroughGateway(RULES);
     const result = await agent.callTool({ name: "files__write_file",
       arguments: { path: "a.txt", text: "hi" } });
     expect(text(result)).toBe("wrote a.txt");
-    expect(files.calls).toEqual(["write_file a.txt"]);
+    expect(files.calls).toEqual(['write_file a.txt "hi"']);
   });
 
   it("returns the upstream's result exactly, structured content and metadata included", async () => {

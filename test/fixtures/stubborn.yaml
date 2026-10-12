@@ -1,0 +1,3 @@
+servers:
+  stubborn: {command: node, args: [--import, tsx, test/fixtures/stubborn-server.ts]}
+tools: {}

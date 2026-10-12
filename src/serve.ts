@@ -21,6 +21,8 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 
 const MAX_BODY_BYTES = 1_000_000;
+/** How long a stopping server waits for connections to end before cutting them. */
+const CLOSE_GRACE_MS = 2_000;
 
 export interface HttpOptions {
   host?: string;
@@ -29,6 +31,13 @@ export interface HttpOptions {
   /** A session unused this long is closed. */
   idleSeconds?: number;
   maxSessions?: number;
+}
+
+export interface HttpGateway {
+  server: HttpServer;
+  port: number;
+  /** Ends every session, then stops the server. */
+  close(): Promise<void>;
 }
 
 interface Session {
@@ -40,7 +49,7 @@ export async function serveHttp(
   makeServer: () => Server,
   port: number,
   options: HttpOptions = {},
-): Promise<HttpServer> {
+): Promise<HttpGateway> {
   const { host = "127.0.0.1", idleSeconds = 1800, maxSessions = 100 } = options;
   const sessions = new Map<string, Session>();
   let hosts = new Set<string>();
@@ -93,10 +102,6 @@ export async function serveHttp(
       }
     }
   }, Math.min(60_000, idleSeconds * 500)).unref();
-  http.on("close", () => {
-    clearInterval(sweeper);
-    for (const session of sessions.values()) void session.transport.close();
-  });
 
   await new Promise<void>((resolve, reject) => {
     http.once("error", reject);
@@ -109,7 +114,21 @@ export async function serveHttp(
   const names = host === "127.0.0.1" || host === "localhost" ? ["127.0.0.1", "localhost"] : [host];
   hosts = new Set(names.map((n) => `${n}:${bound}`));
   origins = new Set([...names.map((n) => `http://${n}:${bound}`), ...(options.allowedOrigins ?? [])]);
-  return http;
+
+  async function close(): Promise<void> {
+    clearInterval(sweeper);
+    const closed = new Promise<void>((resolve) => http.close(() => resolve()));
+    // An open event stream holds its connection, and http.close() waits for every
+    // connection: the sessions have to end first.
+    await Promise.allSettled([...sessions.values()].map((s) => s.transport.close()));
+    sessions.clear();
+    http.closeIdleConnections();
+    const cut = setTimeout(() => http.closeAllConnections(), CLOSE_GRACE_MS).unref();
+    await closed;
+    clearTimeout(cut);
+  }
+
+  return { server: http, port: bound, close };
 }
 
 class BodyError extends Error {}

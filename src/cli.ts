@@ -1,37 +1,33 @@
 #!/usr/bin/env node
 /**
- * agentguard --config agentguard.yaml            serve the agent over stdio
- * agentguard --config agentguard.yaml --http 3333 serve it over Streamable HTTP
- *
- * Decisions and lifecycle events are written to stderr as JSON lines (stdout
- * carries the stdio protocol). The gateway stops when the agent closes stdin
- * (stdio mode) or on SIGINT/SIGTERM, and closes its upstream servers with it.
+ * The agentguard command; usage is in the README. stdout carries the stdio
+ * protocol, so the gateway's own log goes to stderr as JSON lines.
  */
-import type { Server as HttpServer } from "node:http";
 import { parseArgs } from "node:util";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig } from "./config.js";
 import { createGateway } from "./gateway.js";
 import { Policy } from "./policy.js";
-import { serveHttp } from "./serve.js";
+import { type HttpGateway, serveHttp } from "./serve.js";
 import { connect, transportFor, type Upstream } from "./upstream.js";
 
 const log = (event: object) => process.stderr.write(`${JSON.stringify(event)}\n`);
 const upstreams: Upstream[] = [];
-let http: HttpServer | undefined;
+let http: HttpGateway | undefined;
 let stdio: StdioServerTransport | undefined;
-let stopping = false;
+let stopping: Promise<void> | undefined;
 
-async function stop(code: number): Promise<never> {
-  if (!stopping) {
-    stopping = true;
+/** Stops the gateway and its upstreams. Asked again (a second signal), it waits for
+ * the shutdown already under way: exiting early would leave upstreams running. */
+function stop(code: number): Promise<never> {
+  stopping ??= (async () => {
     await stdio?.close();
-    await new Promise<void>((resolve) => (http ? http.close(() => resolve()) : resolve()));
+    await http?.close();
     await Promise.allSettled(upstreams.map((u) => u.client.close()));
     log({ event: "stopped", code });
-  }
-  process.exit(code);
+  })();
+  return stopping.finally(() => process.exit(code)) as Promise<never>;
 }
 
 process.on("SIGINT", () => void stop(0));
@@ -52,7 +48,7 @@ try {
   const makeGateway = () => createGateway(upstreams, policy, log);
   if (values.http) {
     http = await serveHttp(makeGateway, Number(values.http));
-    log({ event: "listening", url: `http://127.0.0.1:${values.http}/mcp` });
+    log({ event: "listening", url: `http://127.0.0.1:${http.port}/mcp` });
   } else {
     stdio = new StdioServerTransport();
     process.stdin.on("end", () => void stop(0));

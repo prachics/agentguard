@@ -16,9 +16,9 @@ function alive(pid: number): boolean {
 }
 
 /** The CLI as a child process, with its stderr JSON lines collected. */
-function gateway(config: string): { child: ChildProcess; events: Array<Record<string, unknown>>;
-  exited: Promise<number | null> } {
-  const child = spawn("node", [...CLI, config], { stdio: ["pipe", "pipe", "pipe"] });
+function gateway(config: string, ...args: string[]): { child: ChildProcess;
+  events: Array<Record<string, unknown>>; exited: Promise<number | null> } {
+  const child = spawn("node", [...CLI, config, ...args], { stdio: ["pipe", "pipe", "pipe"] });
   const events: Array<Record<string, unknown>> = [];
   let buffer = "";
   child.stderr?.on("data", (chunk: Buffer) => {
@@ -35,6 +35,16 @@ function gateway(config: string): { child: ChildProcess; events: Array<Record<st
   });
   const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
   return { child, events, exited };
+}
+
+/** Resolves with the value, or rejects if it takes longer than `ms`. */
+function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([promise, new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error(`still waiting after ${ms} ms`)), ms))]);
+}
+
+function upstreamPid(events: Array<Record<string, unknown>>): number {
+  return events.find((e) => e.event === "upstream")?.pid as number;
 }
 
 async function until(check: () => boolean, ms = 15_000): Promise<void> {
@@ -87,5 +97,45 @@ describe("the command line", () => {
     expect(pid).toBeGreaterThan(0);
     expect(events.some((e) => e.event === "failed")).toBe(true);
     await until(() => !alive(pid), 5_000);
+  }, 30_000);
+
+  it("stops on SIGTERM while an HTTP client holds an event stream open", async () => {
+    const { child, events, exited } = gateway("test/fixtures/stdio.yaml", "--http", "0");
+    await until(() => events.some((e) => e.event === "listening"));
+    const url = events.find((e) => e.event === "listening")?.url as string;
+    const init = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+        protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x", version: "1" } } }),
+    });
+    const session = init.headers.get("mcp-session-id") ?? "";
+    await init.text();
+    const stream = await fetch(url, { headers: { accept: "text/event-stream",
+      "mcp-session-id": session, "mcp-protocol-version": "2025-06-18" } });
+    expect(stream.status).toBe(200);
+    const pid = upstreamPid(events);
+    try {
+      child.kill("SIGTERM");
+      expect(await within(exited, 8_000)).toBe(0);
+      expect(alive(pid)).toBe(false);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  }, 30_000);
+
+  it("finishes stopping its upstreams when a second signal arrives mid-shutdown", async () => {
+    const { child, events, exited } = gateway("test/fixtures/stubborn.yaml");
+    await until(() => events.some((e) => e.event === "upstream"));
+    const pid = upstreamPid(events);
+    try {
+      child.kill("SIGTERM");
+      await new Promise((r) => setTimeout(r, 300));    // the upstream is still being asked to stop
+      child.kill("SIGTERM");
+      expect(await within(exited, 10_000)).toBe(0);
+      expect(alive(pid)).toBe(false);
+    } finally {
+      if (alive(pid)) process.kill(pid, "SIGKILL");
+    }
   }, 30_000);
 });

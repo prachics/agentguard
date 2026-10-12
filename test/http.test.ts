@@ -1,17 +1,16 @@
-import type { Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { createGateway } from "../src/gateway.js";
 import { Policy } from "../src/policy.js";
-import { type HttpOptions, serveHttp } from "../src/serve.js";
+import { type HttpGateway, type HttpOptions, serveHttp } from "../src/serve.js";
 import { connect, transportFor } from "../src/upstream.js";
 import { filesServer, inMemoryUpstream, text } from "./helpers.js";
 
-const open: HttpServer[] = [];
+const open: HttpGateway[] = [];
 afterEach(async () => {
-  await Promise.all(open.splice(0).map((s) => new Promise((r) => s.close(r))));
+  await Promise.all(open.splice(0).map((s) => s.close()));
 });
 
 const READ = { files__read_file: { allow: true, kind: "read" as const } };
@@ -20,8 +19,7 @@ async function start(options: HttpOptions = {}) {
   const { upstream } = await inMemoryUpstream("files", filesServer().server);
   const http = await serveHttp(() => createGateway([upstream], new Policy(READ)), 0, options);
   open.push(http);
-  const port = (http.address() as AddressInfo).port;
-  return { url: `http://127.0.0.1:${port}/mcp`, port };
+  return { url: `http://127.0.0.1:${http.port}/mcp`, port: http.port, http };
 }
 
 async function agent(url: string) {
@@ -91,6 +89,20 @@ describe("serving over Streamable HTTP", () => {
     await expect(client.listTools()).rejects.toThrow();
   });
 
+  it("stops promptly while a client holds an event stream open", async () => {
+    const { url, http } = await start();
+    const init = await initialize(url);
+    const session = init.headers.get("mcp-session-id") ?? "";
+    await init.text();
+    const events = await fetch(url, { headers: { accept: "text/event-stream",
+      "mcp-session-id": session, "mcp-protocol-version": "2025-06-18" } });
+    expect(events.status).toBe(200);
+    const started = Date.now();
+    await http.close();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    open.splice(open.indexOf(http), 1);
+  });
+
   it("caps the number of open sessions", async () => {
     const { url } = await start({ maxSessions: 1 });
     await agent(url);
@@ -105,17 +117,17 @@ describe("serving over Streamable HTTP", () => {
   it("listens on this machine only by default", async () => {
     const http = await serveHttp(() => createGateway([], new Policy({})), 0);
     open.push(http);
-    expect((http.address() as AddressInfo).address).toBe("127.0.0.1");
+    expect((http.server.address() as AddressInfo).address).toBe("127.0.0.1");
   });
 
   it("forwards to an upstream that itself speaks Streamable HTTP", async () => {
     const upstreamHttp = await serveHttp(() => filesServer().server.server, 0);
     open.push(upstreamHttp);
-    const upstreamUrl = `http://127.0.0.1:${(upstreamHttp.address() as AddressInfo).port}/mcp`;
+    const upstreamUrl = `http://127.0.0.1:${upstreamHttp.port}/mcp`;
     const upstream = await connect("files", transportFor({ url: upstreamUrl }));
     const http = await serveHttp(() => createGateway([upstream], new Policy(READ)), 0);
     open.push(http);
-    const { client } = await agent(`http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`);
+    const { client } = await agent(`http://127.0.0.1:${http.port}/mcp`);
     expect(text(await client.callTool({ name: "files__read_file", arguments: { path: "c" } })))
       .toBe("contents of c");
     await client.close();
