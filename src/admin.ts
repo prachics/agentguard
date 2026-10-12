@@ -35,7 +35,12 @@ export async function serveAdmin(store: Store, keys: Keys, port: number): Promis
         await store.expireOverdue();
         const status = url.searchParams.get("status");
         if (status !== null && !STATUSES.has(status)) return send(res, 400, { error: "unknown status" });
-        return send(res, 200, { approvals: await store.approvals((status ?? undefined) as Status | undefined) });
+        const limit = Number(url.searchParams.get("limit") ?? 100);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+          return send(res, 400, { error: "limit must be 1 to 1000" });
+        }
+        return send(res, 200,
+          { approvals: await store.approvals((status ?? undefined) as Status | undefined, limit) });
       }
       if (req.method === "GET" && url.pathname === "/admin/audit") {
         const limit = Number(url.searchParams.get("limit") ?? 100);

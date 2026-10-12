@@ -1,10 +1,9 @@
 /**
  * Postgres: the approvals that write calls wait on, and the audit log.
  *
- * The audit log is append-only: triggers refuse UPDATE, DELETE and TRUNCATE on it,
- * so a decision, once written, stays as written. That holds against the gateway
- * and anything using its connection; the owner of the tables can drop the
- * triggers, which a separate, insert-only role for the gateway would prevent. An approval is pending until it is
+ * The audit log is append-only: triggers refuse UPDATE, DELETE and TRUNCATE, which
+ * binds the gateway's connections; the tables' owner can drop them, which a
+ * separate, insert-only role for the gateway would prevent. An approval is pending until it is
  * decided exactly once (approved or denied by a named approver, or expired, or
  * cancelled by the agent); the decision is made with a conditional UPDATE, so two
  * decisions cannot both land, and announced with NOTIFY to the call waiting on it.
@@ -79,6 +78,8 @@ export interface AuditRow extends AuditEvent {
 
 export class Store {
   private listener: pg.PoolClient | undefined;
+  private releaseListener: ((error?: Error) => void) | undefined;
+  private reconnecting = false;
   private closed = false;
   private readonly waiters = new Map<string, Set<() => void>>();
 
@@ -114,50 +115,70 @@ export class Store {
 
   async close(): Promise<void> {
     this.closed = true;
-    this.listener?.release();
-    this.listener = undefined;
+    this.releaseListener?.();
+    this.listener = this.releaseListener = undefined;
     await this.pool.end();
   }
 
   /**
-   * One connection is kept for LISTEN. If it is lost, another is opened (retrying
-   * every second), and every waiting call is woken to read its approval again,
-   * since a decision may have been announced while nobody was listening.
+   * One connection is kept for LISTEN. If it is lost, one reconnect loop replaces
+   * it, and every waiting call is woken to read its approval again, since a
+   * decision may have been announced while nobody listened. Each connection taken
+   * for listening is released exactly once, whatever fails.
    */
   private async listen(): Promise<void> {
-    const listener = await this.pool.connect();
-    if (this.closed) {                       // closed while this was connecting
-      listener.release();
-      return;
-    }
-    listener.on("notification", (message) => {
+    const client = await this.pool.connect();
+    let released = false;
+    const release = (error?: Error) => {
+      if (!released) {
+        released = true;
+        client.release(error);
+      }
+    };
+    client.on("notification", (message) => {
       for (const wake of this.waiters.get(message.payload ?? "") ?? []) wake();
     });
-    listener.on("error", (error) => {
+    client.on("error", (error) => {
       this.log({ event: "database", error: error.message, listening: false });
-      listener.release(error);
-      if (this.listener === listener) this.listener = undefined;
-      void this.relisten();
+      release(error);
+      if (this.listener === client) {
+        this.listener = this.releaseListener = undefined;
+        void this.relisten();
+      }
     });
-    await listener.query(`LISTEN ${CHANNEL}`);
-    if (this.closed) {                       // closed while LISTEN was on its way
-      listener.release();
+    try {
+      await client.query(`LISTEN ${CHANNEL}`);
+    } catch (error) {
+      release(error as Error);
+      throw error;
+    }
+    if (this.closed || released) {           // closed, or lost, while LISTEN was on its way
+      release();
+      if (!this.closed) throw new Error("the listening connection was lost");
       return;
     }
-    this.listener = listener;
+    this.listener = client;
+    this.releaseListener = release;
   }
 
   private async relisten(): Promise<void> {
-    let wait = this.relistenAfterMs;
-    while (!this.closed && !this.listener) {
-      await new Promise((r) => setTimeout(r, wait));
-      wait = 1000;
-      try {
-        await this.listen();
-      } catch {
-        continue;
+    if (this.reconnecting) return;          // one loop at a time
+    this.reconnecting = true;
+    try {
+      let wait = this.relistenAfterMs;
+      while (!this.closed && !this.listener) {
+        await new Promise((r) => setTimeout(r, wait));
+        wait = 1000;
+        if (this.closed || this.listener) break;
+        try {
+          await this.listen();
+        } catch {
+          continue;
+        }
+        for (const set of this.waiters.values()) for (const wake of set) wake();
       }
-      for (const set of this.waiters.values()) for (const wake of set) wake();
+    } finally {
+      this.reconnecting = false;
     }
   }
 
@@ -200,10 +221,12 @@ export class Store {
     return rows[0];
   }
 
-  async approvals(status?: Status): Promise<Approval[]> {
+  /** The newest `limit` approvals (with this status), oldest first. */
+  async approvals(status?: Status, limit = 100): Promise<Approval[]> {
     const { rows } = await this.pool.query(
-      `SELECT * FROM approvals WHERE $1::text IS NULL OR status = $1 ORDER BY requested_at`,
-      [status ?? null]);
+      `SELECT * FROM (SELECT * FROM approvals WHERE $1::text IS NULL OR status = $1
+                      ORDER BY requested_at DESC LIMIT $2) newest ORDER BY requested_at`,
+      [status ?? null, limit]);
     return rows;
   }
 
@@ -213,20 +236,35 @@ export class Store {
    */
   async decide(id: string, status: Exclude<Status, "pending">, by: string | null,
     note?: string): Promise<Approval | undefined> {
-    // One statement: the update and the notification commit together, and a lost
-    // connection is the pool's to clean up, not a transaction left open here. An
-    // approver may not decide what has run out of time; expiring and cancelling may.
-    const { rows } = await this.pool.query(
-      `WITH decided AS (
-         UPDATE approvals SET status = $2, decided_by = $3, decided_at = now(), note = $4
-         WHERE id = $1 AND status = 'pending'
-           AND (expires_at > now() OR $2 IN ('expired', 'cancelled'))
-         RETURNING *)
-       SELECT decided.*, pg_notify($5, decided.id::text) AS notified FROM decided`,
-      [id, status, by, note ?? null, CHANNEL]);
-    if (!rows.length) return undefined;
-    const { notified: _, ...approval } = rows[0];
-    return approval as Approval;
+    const client = await this.pool.connect();
+    let failure: Error | undefined;
+    try {
+      await client.query("BEGIN");
+      // The row is locked first and the deadline read after, with the clock as it
+      // is then: a decision kept waiting by a lock is judged by when it got the row.
+      // An approver may not decide what has run out of time; expiring and
+      // cancelling may.
+      // Two statements: within one, the clock is read before the lock is granted.
+      await client.query("SELECT 1 FROM approvals WHERE id = $1 FOR UPDATE", [id]);
+      const { rows: [row] } = await client.query(
+        "SELECT status, expires_at > clock_timestamp() AS open FROM approvals WHERE id = $1", [id]);
+      if (!row || row.status !== "pending" || (!row.open && status !== "expired" && status !== "cancelled")) {
+        await client.query("ROLLBACK");
+        return undefined;
+      }
+      const { rows } = await client.query(
+        `UPDATE approvals SET status = $2, decided_by = $3, decided_at = clock_timestamp(), note = $4
+         WHERE id = $1 RETURNING *`, [id, status, by, note ?? null]);
+      await client.query("SELECT pg_notify($1, $2)", [CHANNEL, id]);
+      await client.query("COMMIT");          // the notification goes out with the commit
+      return rows[0];
+    } catch (error) {
+      failure = error as Error;
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release(failure);               // a connection that failed is not reused
+    }
   }
 
   /**

@@ -62,6 +62,38 @@ describe("approvals", () => {
     expect(asked).toMatchObject({ caller: "ci", role: "writer", arguments: { path: "notes/a", text: "hi" } });
   });
 
+  dbIt("asks for no approval when the role or the arguments are refused first", async () => {
+    const strict: Record<string, Rule> = {
+      files__write_file: { allow: true, kind: "write", approval: true, roles: ["writer"],
+        args: { properties: { path: { type: "string", pattern: "^notes/" } } } } };
+    const reader = await agentThroughGateway(strict, { name: "dash", role: "reader" }, undefined,
+      { store, timeoutMs: 5_000 });
+    expect(text(await reader.agent.callTool(WRITE))).toContain("role reader may not call");
+    const writer = await agentThroughGateway(strict, { name: "ci", role: "writer" }, undefined,
+      { store, timeoutMs: 5_000 });
+    expect(text(await writer.agent.callTool({ name: "files__write_file",
+      arguments: { path: "/etc/passwd", text: "x" } }))).toContain("must match pattern");
+    expect(await store.approvals()).toEqual([]);
+  });
+
+  dbIt("does not let an approval spend past the rate limit, and calls nothing while waiting", async () => {
+    const limited: Record<string, Rule> = {
+      files__write_file: { allow: true, kind: "write", approval: true, rate: { per_minute: 1 } } };
+    const { agent, files } = await agentThroughGateway(limited, { name: "ci" }, () => 0,
+      { store, timeoutMs: 5_000 });
+    const first = agent.callTool(WRITE);
+    for (let i = 0; i < 200 && !(await store.approvals("pending")).length; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(files.calls).toEqual([]);                       // nothing runs while it waits
+    await decideWhenAsked("approved", "alice");
+    await first;
+    const second = agent.callTool(WRITE);
+    await decideWhenAsked("approved", "alice");
+    expect(text(await second)).toContain("reached the limit of 1 calls a minute");
+    expect(files.calls).toHaveLength(1);
+  });
+
   dbIt("refuses a denied write with the approver's reason, without calling the tool", async () => {
     const { agent, files, audit } = await agentThroughGateway(RULES, { name: "ci" }, undefined,
       { store, timeoutMs: 5_000 });
@@ -149,10 +181,13 @@ describe("writing decisions down", () => {
     const first = agent.callTool({ name: "files__read_file", arguments: { path: "a" } });
     await settled(pending, 1);
     pending[0]!.settle(false);
+    await settled(pending, 2);                             // the refusal is written down too
+    expect(pending[1]!.allow).toBe(false);
+    pending[1]!.settle(true);
     expect(text(await first)).toContain("could not be written to the audit log: disk full");
     const second = agent.callTool({ name: "files__read_file", arguments: { path: "a" } });
-    await settled(pending, 2);
-    pending[1]!.settle(true);
+    await settled(pending, 3);
+    pending[2]!.settle(true);
     expect(text(await second)).toBe("contents of a");     // the allowance was given back
     expect(files.calls).toEqual(["read_file a"]);
   });

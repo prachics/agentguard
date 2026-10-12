@@ -146,4 +146,28 @@ describe("the store", () => {
       new Promise((r) => setTimeout(() => r("still waiting"), 5_000))])).resolves.toBe("closed");
   });
 
+
+  dbIt("refuses an approval whose deadline passed while it waited for the row", async () => {
+    const asked = await store.requestApproval({ tool: "t", caller: "ci", arguments: {} }, 300);
+    const holder = new pg.Client({ connectionString: DATABASE_URL, options: `-c search_path=${schema}` });
+    await holder.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT 1 FROM approvals WHERE id = $1 FOR UPDATE", [asked.id]);
+      const deciding = store.decide(asked.id, "approved", "alice");   // started before the deadline
+      await new Promise((r) => setTimeout(r, 500));                    // the deadline passes meanwhile
+      await holder.query("ROLLBACK");
+      expect(await deciding).toBeUndefined();
+      expect((await store.approval(asked.id))?.status).toBe("pending");
+    } finally {
+      await holder.end();
+    }
+  });
+
+  dbIt("lists the newest approvals, oldest first, up to a limit", async () => {
+    for (let i = 0; i < 3; i++) {
+      await store.requestApproval({ tool: `t${i}`, caller: "ci", arguments: {} }, 60_000);
+    }
+    expect((await store.approvals(undefined, 2)).map((a) => a.tool)).toEqual(["t1", "t2"]);
+  });
 });

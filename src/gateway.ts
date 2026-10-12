@@ -107,7 +107,7 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       await write(true, reason, approval);
     } catch (error) {
       policy.refund(name, caller);           // not forwarded, so not counted
-      return refusal(name, `the decision could not be written to the audit log: ${message(error)}`);
+      return refuse(`the decision could not be written to the audit log: ${message(error)}`, approval);
     }
     if (extra.signal.aborted) {              // cancelled while the allow was being written
       policy.refund(name, caller);
