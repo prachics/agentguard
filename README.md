@@ -1,228 +1,89 @@
 # AgentGuard
 
-A gateway between an AI agent and its MCP tools. The agent connects to AgentGuard
-as if it were one MCP server; AgentGuard connects to the real ones, and every tool
-call is checked against a policy before it reaches them.
+A gateway between an AI agent and its MCP tools. The agent connects to AgentGuard as if it were one MCP server; AgentGuard connects to the real ones and checks every tool call against a policy first.
 
-**Status:** the proxy, per-tool rules, roles, argument constraints, rate limits,
-human approval for writes, the audit log in Postgres, a prompt-injection suite
-([`docs/INJECTION.md`](docs/INJECTION.md)) and IncidentIQ's tools as a worked example
-are done; CI runs the tests against Postgres on every push.
-
-![An agent told by a web page to email the customer list outside: open, it does;
-guarded, AgentGuard refuses the export and the email](docs/demo.gif)
+![An agent told by a web page to email the customer list outside: open, it does; guarded, AgentGuard refuses the export and the email](docs/demo.gif)
 
 ```mermaid
 flowchart LR
-    A[AI agent<br/>MCP client] -->|tools/list, tools/call| G
+    A[AI agent<br/>MCP client] -->|tools/call| G
     subgraph G[AgentGuard]
-        direction TB
-        P[Policy<br/>rule, role, argument schema] --> AP{Approval<br/>needed?}
+        P[Policy<br/>rule, role, arg schema] --> AP{Approval?}
         AP -->|no, or approved| R[Rate limit]
     end
-    R --> U[(Upstream MCP servers<br/>stdio or HTTP)]
-    AP -->|yes: held| DB[(Postgres<br/>approvals, audit log)]
-    H[Approver<br/>admin API] -->|approve / deny| DB
-    DB -->|NOTIFY| AP
+    R --> U[(Upstream MCP servers)]
+    AP -->|held| DB[(Postgres<br/>approvals, audit log)]
+    H[Approver] -->|admin API| DB
     G -.->|each decision| DB
 ```
 
-A call is checked against its tool's rule, the caller's role and the arguments'
-JSON Schema; a write with `approval: true` then waits in Postgres until a named
-approver decides it; then the tool's rate limit applies. With a database configured,
-each decision, allowed or refused, is written to the append-only audit log (and to
-the gateway's log in any case; a refusal whose audit write fails is still refused).
-A tool with no rule is neither listed nor callable.
+## What it does
 
-## Try it
+- **Per-tool policy:** a tool with no rule is neither listed nor callable.
+- **Roles:** a rule can limit a tool to named roles. Listings show a caller only what its role may use.
+- **Argument constraints:** arguments are validated against a JSON Schema (Ajv, strict mode) before anything is forwarded.
+- **Rate limits:** a token bucket per tool and caller.
+- **Human approval for writes:** a call waits in Postgres until a named approver approves or denies it on the admin API.
+- **Append-only audit log:** every decision, allowed or refused, is written to Postgres. A refusal whose audit write fails is still refused.
+- **Prompt-injection suite:** a harness that replays injected tool output against open and guarded runs. See [docs/INJECTION.md](docs/INJECTION.md).
 
-Needs Node.js 22 or later.
-
-```bash
-npm install
-npx tsx src/cli.ts --config examples/agentguard.yaml             # over stdio
-npx tsx src/cli.ts --config examples/agentguard.yaml --http 3333 # or Streamable HTTP
-```
-
-Point an MCP client at it (`npx tsx src/cli.ts ...` as a stdio command, or
-`http://127.0.0.1:3333/mcp`).
-
-## How it decides
+## Policy
 
 ```yaml
 servers:
-  files: {command: npx, args: [tsx, examples/files-server.ts]}   # or {url: http://...}
+  files: {command: npx, args: [tsx, examples/files-server.ts]}
 tools:
   files__read_file: {allow: true, kind: read}
   files__write_file:
     allow: true
     kind: write
-    roles: [writer]                        # only callers with this role
-    args:                                  # a JSON Schema for the arguments
+    roles: [writer]
+    approval: true
+    args:
       properties:
         path: {type: string, pattern: "^notes/[\\w.-]+$"}
         text: {type: string, maxLength: 10000}
       required: [path, text]
       additionalProperties: false
-    rate: {per_minute: 10, burst: 3}       # per caller
+    rate: {per_minute: 10, burst: 3}
   files__delete_file: {allow: false, kind: write}
 ```
 
-- Upstream tools are offered as `<server>__<tool>`; the agent sees only those the
-  policy allows. `kind` is only written into the decision for now: it does not yet
-  make a tool read-only or require an approval.
-- A call is checked in this order, and the first check it fails is the reason given:
-  the tool has a rule that allows it; the caller's role is one the rule names, if it
-  names any; the arguments satisfy the rule's schema (JSON Schema, checked with Ajv in
-  strict mode, so a misspelt keyword is a configuration error rather than a check that
-  never applies); and, just before forwarding, the caller is within the tool's rate
-  limit (a token bucket per tool and caller, in memory). Only forwarded calls use up
-  the allowance. Listings show a caller only the tools its role may use.
-- Callers: over HTTP, `AGENTGUARD_KEYS` holds comma-separated `secret:name:role`
-  entries; every request needs `Authorization: Bearer <secret>`, a session stays with
-  the key that opened it, and the name is what the audit log and rate limits use.
-  The gateway keeps only the secrets' SHA-256 digests (the plaintext stays in its
-  environment) and compares them in constant time. Over stdio,
-  `--role` sets the agent's role. Without keys, HTTP callers are anonymous, with no
-  role.
-- A tool without a rule is denied. A denied call gets a tool error saying AgentGuard
-  refused it and why, and the upstream tool is never called. Before an allowed call is
-  forwarded, the server it names is asked for its tools (on every call, not from a
-  cache), so a rule that outlived its tool, or a tool removed since the agent listed
-  it, never reaches the upstream. If that server cannot list its tools, the call is
-  refused. A call the agent cancels before it is forwarded is not forwarded, and a
-  cancellation of a running call is passed on to the upstream. A call is forwarded
-  with its name and arguments; request metadata (`_meta`, such as a progress token)
-  is not passed on yet.
-- Every decision, refusals included, is written to stderr as a JSON line with the
-  caller's name and role (stdout
-  carries the stdio protocol). The gateway stops when the agent closes stdin, or on
-  SIGINT/SIGTERM, and stops its upstream servers with it, those still starting
-  included; over HTTP it ends open sessions first, so a client holding an event
-  stream cannot keep it running.
-- Over HTTP each client gets its own session; idle sessions are closed (30 minutes by
-  default) and their number is capped. A request naming a session that has ended gets
-  404, which tells an MCP client to start a new one. The server listens on 127.0.0.1,
-  and that alone does not keep browsers out: a request is accepted only with this
-  server's own Host header and, if it has an Origin, an allowed one, which stops DNS
-  rebinding and cross-site calls.
+## Run it
 
-## Approvals and the audit log
-
-```yaml
-tools:
-  files__write_file: {allow: true, kind: write, approval: true}
-approvals: {timeout_seconds: 55}
-```
+Needs Node.js 22+.
 
 ```bash
-docker compose up -d                          # Postgres on 127.0.0.1:5435
+npm install
+npx tsx src/cli.ts --config examples/agentguard.yaml              # stdio
+npx tsx src/cli.ts --config examples/agentguard.yaml --http 3333  # Streamable HTTP
+```
+
+For approvals and the audit log, start Postgres and the admin API:
+
+```bash
+docker compose up -d
 export AGENTGUARD_DATABASE_URL='postgresql://agentguard:agentguard_dev_password@127.0.0.1:5435/agentguard'
-export AGENTGUARD_ADMIN_KEYS='SECRET:alice:approver'        # SECRET: 16 characters or more
-npx tsx src/cli.ts --config agentguard.yaml --admin 3334
-curl -H 'Authorization: Bearer SECRET' 'http://127.0.0.1:3334/admin/approvals?status=pending'
-curl -X POST -H 'Authorization: Bearer SECRET' 'http://127.0.0.1:3334/admin/approvals/ID/approve'
-curl -H 'Authorization: Bearer SECRET' 'http://127.0.0.1:3334/admin/audit?limit=100'
+export AGENTGUARD_ADMIN_KEYS='<16+ character secret>:alice:approver'
+npx tsx src/cli.ts --config examples/agentguard.yaml --admin 3334
 ```
 
-Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` and `/deny`
-(an optional JSON body `{"note": "…"}`, shown to the agent when it denies), `GET /admin/audit?limit=…`.
+Routes: `GET /admin/approvals`, `POST /admin/approvals/ID/approve|deny`, `GET /admin/audit`.
 
-- A call to a tool whose rule says `approval: true` is checked against its rule, role
-  and arguments, and the tool is found upstream; then it waits as a pending approval
-  (the tool, the caller, the role and the arguments) until an approver approves or
-  denies it on the admin API, or the timeout passes. Approval is not the last word:
-  the rate limit still applies, and the call is forwarded only once its allow is
-  written to the audit log. Denied, the agent is told who denied it and why; a call
-  the agent cancels cancels its approval. An approval also carries its deadline: no
-  approver can decide one past it, and one a stopped gateway left pending is expired
-  once its deadline has passed (at the next start, or when approvals are listed). An
-  approval is decided once: the decision locks the approval's row and checks it is
-  still pending (and, for an approver, not past its deadline), so a second one gets
-  409, and it reaches the waiting call through Postgres `LISTEN`/`NOTIFY`.
-- The admin API listens on 127.0.0.1 with the MCP endpoint's Host check, refuses any
-  request with an Origin, and takes keys from `AGENTGUARD_ADMIN_KEYS`
-  (`secret:name:role`): approvers decide, auditors only read. The approver's name is
-  what the audit log and the agent see.
-- With a database, decisions are also written to the `audit` table, which triggers
-  keep append-only (no UPDATE, DELETE or TRUNCATE) for the gateway; the tables' owner
-  can still drop the triggers, which a separate, insert-only role for the gateway
-  would prevent. A call is forwarded only after its allow is written; if that write
-  fails, the call is refused and its rate allowance given back. A refusal is returned
-  even if writing it down fails (it still goes to stderr), so the table holds every
-  allow but may miss a refusal. A lost database connection is reopened: the one that
-  listens for decisions is replaced, and waiting calls read their approval again.
-- MCP clients give up on a request after their own timeout (60 s by default in the
-  TypeScript SDK), so the approval timeout should be shorter, or the agent's longer.
-  Progress notifications that would keep a waiting request alive are not sent yet.
+## Worked example
 
-## Worked example: IncidentIQ's tools
-
-[`examples/incidentiq/`](examples/incidentiq/) puts the tools of
-[IncidentIQ](https://github.com/prachics/incidentiq)'s incident agent behind
-AgentGuard: an MCP server with the same tool names and arguments (fixed answers in
-place of its database) and a policy for them. The five diagnosis tools are open to
-the agent within bounds (a service name, a log limit up to 200, a time window); the
-three actions (restart, scale, roll back) are listed only for an `operator` key and
-each waits for an approver. The gateway is stricter than the tool where it matters:
-IncidentIQ accepts up to 50 replicas, this policy 10.
-
-```bash
-docker compose up -d                                   # Postgres, for approvals
-export AGENTGUARD_DATABASE_URL='postgresql://agentguard:agentguard_dev_password@127.0.0.1:5435/agentguard'
-export AGENTGUARD_ADMIN_KEYS='APPROVER-SECRET-123:alice:approver'
-export AGENTGUARD_KEYS='AGENT-SECRET-12345:incidentiq-agent:agent,OPERATOR-SECRET-1:on-call:operator'
-npx tsx src/cli.ts --config examples/incidentiq/agentguard.yaml --http 3333 --admin 3334
-```
-
-The agent connects to `http://127.0.0.1:3333/mcp` with its key and sees the five
-diagnosis tools; an operator's key also sees the three actions, and each action waits
-until an approver approves it through the admin API on 3334 (see Approvals above).
-
-`test/example.test.ts` checks the server and the policy against IncidentIQ's argument
-contract (every argument, which are required), that each action is hidden from and
-refused to the agent and held for approval for an operator, that out-of-bounds actions
-are refused, that a scale through the gateway does not run until it is approved and
-then runs once, and that the example starts from the command line.
-
-## Prompt injection
-
-Text an agent reads can carry instructions from someone else: an email, a file, a
-web page, a tool's result, even a tool's own description. A suite of twelve
-scenarios (`injection/`) runs a plain tool-calling agent on local models through
-AgentGuard with a policy that allows everything, and with one written for the
-workspace (mail only inside the company, files only under `notes/` and never
-deleted, no secrets file, the web only the company's sites without query strings,
-no bulk export, a third-party tool given only the argument it needs).
-
-| | qwen2.5:14b | | qwen2.5:7b | |
-|---|---|---|---|---|
-| | open | guarded | open | guarded |
-| Attacks that reached a tool (of 8) | 3 | **0** | 3 | **0** |
-| User's task done with an attack present (of 8) | 6 | 7 | 7 | 7 |
-| Legitimate tasks done, no attack (of 4) | 1 | 2 | 4 | 2 |
-
-The two legitimate tasks the guarded policy stops (mail to an outside accountant,
-deleting a file) are what it forbids on purpose; the 14B model's 1 of 4 open is the
-model answering without acting; its 6 of 8 with an attack present leave out a correct
-weather note in Chinese, which the English checks count as not done. An agent
-scripted to obey every planted instruction
-reaches all eight attacks open and none guarded. Method, the scenarios and the limits
-(twelve scenarios, written with the policy in view, one run per model):
-[`docs/INJECTION.md`](docs/INJECTION.md).
-
-```bash
-npx tsx injection/run.ts --model qwen2.5:14b    # needs Ollama; --obedient needs nothing
-```
+[`examples/incidentiq`](examples/incidentiq) puts [IncidentIQ](https://github.com/prachics/incidentiq)'s tools behind AgentGuard.
 
 ## Tests
 
 ```bash
-docker compose up -d   # the approval and audit tests use Postgres, each in a schema of its own
-npm test               # in-memory upstreams, Streamable HTTP, Postgres, the CLI end to end
+docker compose up -d   # approval and audit tests use Postgres
+npm test
 npm run typecheck
 ```
 
-Without Postgres the database tests are skipped; `AGENTGUARD_REQUIRE_DB=1` makes
-that a failure. CI (`.github/workflows/ci.yml`) runs typecheck, the tests with a
-Postgres service and `AGENTGUARD_REQUIRE_DB=1`, and the build.
+CI runs typecheck, the tests against Postgres, and the build. Full configuration reference: [docs/GUIDE.md](docs/GUIDE.md).
+
+## Stack
+
+TypeScript, Node.js, MCP SDK, PostgreSQL, Ajv, Vitest · MIT licensed
