@@ -74,6 +74,15 @@ Routes: `GET /admin/approvals`, `POST /admin/approvals/ID/approve|deny`, `GET /a
 
 [`examples/incidentiq`](examples/incidentiq) puts [IncidentIQ](https://github.com/prachics/incidentiq)'s tools behind AgentGuard.
 
+## Layout
+
+| Path | What is there |
+|---|---|
+| `src/` | The gateway: `gateway.ts` (call flow), `policy.ts` (rules), `admin.ts` (approval and audit API), `store.ts` (Postgres) |
+| `examples/` | A sample policy, a sample upstream server, and IncidentIQ's tools |
+| `injection/` | Prompt-injection harness and recorded runs |
+| `test/` | Vitest suites |
+
 ## Tests
 
 ```bash
