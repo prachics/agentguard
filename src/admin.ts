@@ -109,11 +109,14 @@ export async function serveAdmin(store: Store, keys: Keys, port: number,
           if (!/^\d{1,18}$/.test(before)) return send(res, 400, { error: "before must be an audit row id" });
           filter.before = before;
         }
-        for (const key of ["tool", "caller"] as const) {
+        for (const key of ["tool", "caller", "session", "layer"] as const) {
           const value = url.searchParams.get(key);
           if (value !== null) filter[key] = value.slice(0, 200);
         }
         return send(res, 200, { audit: await store.audit(limit, filter) });
+      }
+      if (req.method === "GET" && url.pathname === "/admin/audit/verify") {
+        return send(res, 200, { chain: await store.verifyAudit() });
       }
       if (req.method === "GET" && url.pathname === "/admin/overview") {
         await store.expireOverdue();

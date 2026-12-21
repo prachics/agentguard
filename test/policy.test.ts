@@ -21,7 +21,7 @@ describe("the policy", () => {
     const args = { path: "notes/a", text: "hi" };
     expect(policy.decide("files__write_file", args, writer).allow).toBe(true);
     expect(policy.decide("files__write_file", args, reader))
-      .toEqual({ allow: false, reason: "role reader may not call files__write_file" });
+      .toEqual({ allow: false, reason: "role reader may not call files__write_file", layer: "role" });
     expect(policy.decide("files__write_file", args, { name: "stdio" }).reason)
       .toBe("a caller without a role may not call files__write_file");
     expect([policy.visible("files__write_file", writer), policy.visible("files__write_file", reader)])
@@ -36,7 +36,7 @@ describe("the policy", () => {
     [{ path: "notes/a", text: "x".repeat(101) }, "arguments.text must NOT have more than 100 characters"],
     [undefined, "arguments must have required property 'path'"],
   ])("refuses arguments outside the tool's schema: %j", (args, reason) => {
-    expect(new Policy(RULES).decide("files__write_file", args, writer)).toEqual({ allow: false, reason });
+    expect(new Policy(RULES).decide("files__write_file", args, writer)).toEqual({ allow: false, reason, layer: "schema" });
   });
 
   it("limits each caller's calls to a tool, refilling over the minute", () => {

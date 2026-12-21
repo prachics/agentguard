@@ -10,6 +10,7 @@ tools:
   files__write_file:
     allow: true
     kind: write
+    approval: false             # true holds each call for a person (needs Postgres and --admin)
     args:                       # a JSON Schema the call's arguments must satisfy
       properties:
         path: {type: string, pattern: "^[\\w.-]+$"}    # a file name, no directories

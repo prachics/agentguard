@@ -8,7 +8,7 @@
  * cancelled by the agent); the decision is made with a conditional UPDATE, so two
  * decisions cannot both land, and announced with NOTIFY to the call waiting on it.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import pg from "pg";
 import type { AuditEvent } from "./gateway.js";
 
@@ -41,6 +41,13 @@ CREATE TABLE IF NOT EXISTS audit (
   reason      TEXT        NOT NULL,
   approval_id UUID        REFERENCES approvals (id)
 );
+
+-- Added after the first release: a database from then gains them, empty for old rows.
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS session   TEXT;
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS layer     TEXT;
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS arguments JSONB;
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS hash      TEXT;
+CREATE INDEX IF NOT EXISTS audit_session ON audit (session) WHERE session IS NOT NULL;
 
 CREATE OR REPLACE FUNCTION audit_is_append_only() RETURNS trigger AS $$
 BEGIN
@@ -80,13 +87,60 @@ export interface Approval {
 
 export interface AuditRow extends AuditEvent {
   id: string;
+  /** This row's link in the chain (see chainHash), absent on rows from before it. */
+  hash?: string;
 }
+
+/** What verifyAudit found: the chain is intact up to `checked` rows, or broken at a row. */
+export interface ChainReport {
+  rows: number;
+  /** Rows written before the chain existed, which carry no hash. */
+  unchained: number;
+  ok: boolean;
+  /** The first row whose hash does not match what came before it. */
+  brokenAt?: string;
+  /** The newest row's hash: kept somewhere else, it also shows rows removed from the end. */
+  head?: string;
+}
+
+/**
+ * The hash that links an audit row to the one before it: SHA-256 of the previous
+ * row's hash and the row's content as canonical JSON (keys sorted). Changing,
+ * removing or reordering any earlier row changes every hash after it.
+ */
+export function chainHash(previous: string | null, row: AuditEvent): string {
+  const content = canonical({ at: new Date(row.at).toISOString(), tool: row.tool, caller: row.caller,
+    role: row.role ?? null, allow: row.allow, reason: row.reason, approval: row.approval ?? null,
+    session: row.session ?? null, layer: row.layer ?? null, arguments: row.arguments ?? null });
+  return createHash("sha256").update(`${previous ?? ""}\n${content}`).digest("hex");
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((k) =>
+      `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/** A caller already has as many calls waiting for approval as it may. */
+export class TooManyPending extends Error {
+  constructor(readonly pending: number) {
+    super(`${pending} calls already wait for approval`);
+  }
+}
+
+/** Chained audit writes take this lock, so each reads the hash of the row before it. */
+const AUDIT_LOCK = 4_242_001;
 
 /** Which audit rows to read: newest first, older than `before` (an id) if given. */
 export interface AuditFilter {
   allow?: boolean;
   tool?: string;
   caller?: string;
+  session?: string;
+  layer?: string;
   before?: string;
 }
 
@@ -232,40 +286,112 @@ export class Store {
     return () => this.watchers.delete(fn);
   }
 
+  /** Appends a row to the chain and announces it, in one transaction. */
   async recordAudit(event: AuditEvent): Promise<void> {
-    // One statement, so the row and its announcement land together.
-    await this.pool.query(
-      `WITH row AS (INSERT INTO audit (at, tool, caller, role, allow, reason, approval_id)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id)
-       SELECT pg_notify('${EVENTS}', 'audit') FROM row`,
-      [event.at, event.tool, event.caller, event.role ?? null, event.allow, event.reason,
-        event.approval ?? null],
-    );
+    // Stored and hashed in the form it is read back in: JSON values as JSON parses them.
+    const at = new Date(event.at).toISOString();
+    const args = event.arguments === undefined ? null : JSON.parse(JSON.stringify(event.arguments));
+    const client = await this.pool.connect();
+    let failure: Error | undefined;
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock($1)", [AUDIT_LOCK]);
+      const { rows: [last] } = await client.query(
+        "SELECT hash FROM audit WHERE hash IS NOT NULL ORDER BY id DESC LIMIT 1");
+      const hash = chainHash(last?.hash ?? null, { ...event, at, arguments: args ?? undefined });
+      await client.query(
+        `INSERT INTO audit (at, tool, caller, role, allow, reason, approval_id, session, layer, arguments, hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [at, event.tool, event.caller, event.role ?? null, event.allow, event.reason, event.approval ?? null,
+          event.session ?? null, event.layer ?? null, args === null ? null : JSON.stringify(args), hash]);
+      await client.query("SELECT pg_notify($1, 'audit')", [EVENTS]);
+      await client.query("COMMIT");
+    } catch (error) {
+      failure = error as Error;
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release(failure);
+    }
+  }
+
+  /** Recomputes the chain from the first hashed row, a page at a time. */
+  async verifyAudit(): Promise<ChainReport> {
+    const { rows: [counts] } = await this.pool.query(
+      "SELECT count(*)::int AS rows, count(*) FILTER (WHERE hash IS NULL)::int AS unchained FROM audit");
+    let previous: string | null = null;
+    let after = "0";
+    for (;;) {
+      const { rows } = await this.pool.query(
+        `SELECT id::text, at, tool, caller, role, allow, reason, approval_id AS approval, session, layer,
+                arguments, hash
+         FROM audit WHERE hash IS NOT NULL AND id > $1 ORDER BY audit.id LIMIT 1000`, [after]);
+      if (!rows.length) break;
+      for (const r of rows) {
+        const expected = chainHash(previous, { ...r, at: (r.at as Date).toISOString(),
+          role: r.role ?? undefined, approval: r.approval ?? undefined, session: r.session ?? undefined,
+          layer: r.layer ?? undefined, arguments: r.arguments ?? undefined });
+        if (expected !== r.hash) return { ...counts, ok: false, brokenAt: r.id, ...(previous ? { head: previous } : {}) };
+        previous = r.hash;
+        after = r.id;
+      }
+    }
+    return { ...counts, ok: true, ...(previous ? { head: previous } : {}) };
   }
 
   async audit(limit = 100, filter: AuditFilter = {}): Promise<AuditRow[]> {
     const { rows } = await this.pool.query(
-      `SELECT id::text, at, tool, caller, role, allow, reason, approval_id AS approval
+      `SELECT id::text, at, tool, caller, role, allow, reason, approval_id AS approval, session, layer,
+              arguments, hash
        FROM audit
        WHERE ($2::boolean IS NULL OR allow = $2)
          AND ($3::text IS NULL OR tool = $3)
          AND ($4::text IS NULL OR caller = $4)
          AND ($5::bigint IS NULL OR id < $5)
-       ORDER BY id DESC LIMIT $1`,
-      [limit, filter.allow ?? null, filter.tool ?? null, filter.caller ?? null, filter.before ?? null]);
-    return rows.map((r) => ({ ...r, at: (r.at as Date).toISOString(), role: r.role ?? undefined,
-      approval: r.approval ?? undefined }));
+         AND ($6::text IS NULL OR session = $6)
+         AND ($7::text IS NULL OR layer = $7)
+       ORDER BY audit.id DESC LIMIT $1`,
+      [limit, filter.allow ?? null, filter.tool ?? null, filter.caller ?? null, filter.before ?? null,
+        filter.session ?? null, filter.layer ?? null]);
+    // Absent, not null, for what a row does not have: the shape of an AuditEvent.
+    return rows.map((r) => Object.fromEntries(Object.entries({ ...r, at: (r.at as Date).toISOString() })
+      .filter(([, v]) => v !== null)) as unknown as AuditRow);
   }
 
+  /**
+   * Opens a pending approval, unless the caller already has `maxPending` waiting:
+   * then it throws TooManyPending. The count and the insert happen under a lock per caller, so
+   * concurrent calls cannot pass the cap together.
+   */
   async requestApproval(request: { tool: string; caller: string; role?: string; arguments: unknown },
-    timeoutMs: number): Promise<Approval> {
-    const { rows } = await this.pool.query(
-      `INSERT INTO approvals (id, tool, caller, role, arguments, status, expires_at)
-       VALUES ($1, $2, $3, $4, $5, 'pending', now() + $6 * interval '1 millisecond') RETURNING *`,
-      [randomUUID(), request.tool, request.caller, request.role ?? null,
-        JSON.stringify(request.arguments ?? {}), timeoutMs]);
-    await this.pool.query("SELECT pg_notify($1, 'approval')", [EVENTS]);
-    return rows[0];
+    timeoutMs: number, maxPending = Infinity): Promise<Approval> {
+    const client = await this.pool.connect();
+    let failure: Error | undefined;
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`approvals:${request.caller}`]);
+      const { rows: [{ n }] } = await client.query(
+        "SELECT count(*)::int AS n FROM approvals WHERE caller = $1 AND status = 'pending' AND expires_at > now()",
+        [request.caller]);
+      if (n >= maxPending) {
+        await client.query("ROLLBACK");
+        throw new TooManyPending(n);
+      }
+      const { rows } = await client.query(
+        `INSERT INTO approvals (id, tool, caller, role, arguments, status, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 'pending', now() + $6 * interval '1 millisecond') RETURNING *`,
+        [randomUUID(), request.tool, request.caller, request.role ?? null,
+          JSON.stringify(request.arguments ?? {}), timeoutMs]);
+      await client.query("SELECT pg_notify($1, 'approval')", [EVENTS]);
+      await client.query("COMMIT");
+      return rows[0];
+    } catch (error) {
+      failure = error as Error;
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release(failure);
+    }
   }
 
   async overview(): Promise<Overview> {

@@ -36,7 +36,7 @@ reason for the choice is given.
   (`[masked: aws_key]`) before the agent reads it; arguments with a match are refused;
   arguments are masked before they are stored. Only the detector's name and the JSON
   path are ever logged. Documented limit: an encoded secret gets past a pattern.
-- [ ] **4. Forensic audit and hardening.** Audit rows gain the session, the layer
+- [x] **4. Forensic audit and hardening.** Audit rows gain the session, the layer
   that decided (rule, role, schema, secret, flow, pin, approval, rate, upstream) and
   masked, size-capped arguments; each row is hash-chained to the one before, and
   `agentguard verify-audit` (and the console) checks the chain. A write rule must say
