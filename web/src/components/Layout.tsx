@@ -69,8 +69,9 @@ export function Layout({ current, onSignOut, children }:
 
   return (
     <div className="flex min-h-full flex-col md:flex-row">
-      <aside className="hidden shrink-0 flex-col border-r border-line bg-panel/60 md:sticky md:top-0 md:flex
-        md:h-screen md:w-60">
+      {/* The panel runs the page's full height; its contents stay in view as the page scrolls. */}
+      <aside className="hidden shrink-0 border-r border-line bg-panel/60 md:block md:w-60">
+        <div className="flex flex-col md:sticky md:top-0 md:h-screen">
         <div className="flex items-center gap-2.5 px-5 py-5">
           <span className="grid size-8 place-items-center rounded-lg bg-guard/10 text-guard ring-1 ring-guard/30">
             <Shield width={18} height={18} />
@@ -98,6 +99,7 @@ export function Layout({ current, onSignOut, children }:
               <LogOut width={18} height={18} />
             </button>
           </div>
+        </div>
         </div>
       </aside>
 
