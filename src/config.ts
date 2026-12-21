@@ -74,6 +74,15 @@ export const ConfigSchema = z
       })
       .strict()
       .default({}),
+    // Tool pinning (src/pins.ts): a changed tool definition is held until an approver
+    // accepts it; a new one is trusted meanwhile, or held too.
+    pinning: z
+      .object({
+        enabled: z.boolean().default(true),
+        new_tools: z.enum(["trust", "hold"]).default("trust"),
+      })
+      .strict()
+      .default({}),
     // The secret guard (src/secrets.ts): built-in detectors for keys, tokens and card numbers.
     secrets: z
       .object({

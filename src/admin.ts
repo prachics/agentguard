@@ -16,6 +16,7 @@ import { extname, join, normalize, sep } from "node:path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Rule } from "./config.js";
 import type { Keys } from "./keys.js";
+import { status as pinStatus } from "./pins.js";
 import type { AuditFilter, Status, Store } from "./store.js";
 
 const ROLES = new Set(["approver", "auditor"]);
@@ -59,6 +60,8 @@ export interface AdminContext {
   consoleDir?: string;
   /** How long a held call waits, for the console's countdown. */
   approvalTimeoutSeconds?: number;
+  /** Whether tool pinning is on (its pins are kept in the store). */
+  pinning?: boolean;
 }
 
 export async function serveAdmin(store: Store, keys: Keys, port: number,
@@ -124,6 +127,26 @@ export async function serveAdmin(store: Store, keys: Keys, port: number,
       }
       if (req.method === "GET" && url.pathname === "/admin/policy") {
         return send(res, 200, await policyView(context));
+      }
+      if (req.method === "GET" && url.pathname === "/admin/pins") {
+        if (!context.pinning) return send(res, 200, { enabled: false, pins: [] });
+        const pins = await store.pins();
+        return send(res, 200, { enabled: true, pins: pins.map((p) => ({ ...p, status: pinStatus(p) })) });
+      }
+      if (req.method === "POST" && url.pathname === "/admin/pins/accept") {
+        if (who.role !== "approver") return send(res, 403, { error: "only an approver may accept a tool" });
+        if (!context.pinning) return send(res, 404, { error: "tool pinning is off" });
+        const body = await readJson(req);
+        if (typeof body?.tool !== "string" || typeof body?.hash !== "string") {
+          return send(res, 400, { error: "send the tool and the hash of the definition you reviewed" });
+        }
+        const accepted = await store.accept(body.tool, body.hash, who.name);
+        if (!accepted) {
+          return send(res, 409, { error: "that definition is not the one waiting for review; reload and look again" });
+        }
+        await store.recordAudit({ tool: body.tool, caller: who.name, role: who.role, allow: true, layer: "pin",
+          reason: `${who.name} accepted the definition ${body.hash.slice(0, 12)}`, at: new Date().toISOString() });
+        return send(res, 200, { pin: { ...accepted, status: pinStatus(accepted) } });
       }
       if (req.method === "GET" && url.pathname === "/admin/events") {
         return openStream(req, res);

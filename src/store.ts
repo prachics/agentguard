@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import pg from "pg";
 import type { AuditEvent } from "./gateway.js";
+import type { Pin, PinStore } from "./pins.js";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS approvals (
@@ -50,6 +51,18 @@ ALTER TABLE audit ADD COLUMN IF NOT EXISTS arguments JSONB;
 ALTER TABLE audit ADD COLUMN IF NOT EXISTS hash      TEXT;
 CREATE INDEX IF NOT EXISTS audit_session ON audit (session) WHERE session IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS tool_pins (
+  tool               TEXT        PRIMARY KEY,
+  hash               TEXT        NOT NULL,
+  definition         JSONB       NOT NULL,
+  first_seen         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  accepted_by        TEXT,
+  accepted_at        TIMESTAMPTZ,
+  pending_hash       TEXT,
+  pending_definition JSONB,
+  changed_at         TIMESTAMPTZ
+);
+
 CREATE OR REPLACE FUNCTION audit_is_append_only() RETURNS trigger AS $$
 BEGIN
   RAISE EXCEPTION 'the audit log is append-only';
@@ -68,7 +81,7 @@ const CHANNEL = "agentguard_approvals";
 const EVENTS = "agentguard_events";
 
 /** What changed, as the console is told: it reads the rows again itself. */
-export type Change = "approval" | "audit";
+export type Change = "approval" | "audit" | "pin";
 
 export type Status = "pending" | "approved" | "denied" | "expired" | "cancelled";
 
@@ -158,7 +171,7 @@ export interface Overview {
   callers: Array<{ caller: string; allowed: number; refused: number }>;
 }
 
-export class Store {
+export class Store implements PinStore {
   private listener: pg.PoolClient | undefined;
   private releaseListener: ((error?: Error) => void) | undefined;
   private reconnecting = false;
@@ -398,6 +411,45 @@ export class Store {
     }
   }
 
+  /** Tool pins (src/pins.ts). A definition differing from the pinned one is kept as
+   * pending, and announced the first time it is seen. */
+  async see(tool: string, hash: string, definition: unknown): Promise<Pin> {
+    const json = JSON.stringify(definition);
+    await this.pool.query(
+      "INSERT INTO tool_pins (tool, hash, definition) VALUES ($1, $2, $3) ON CONFLICT (tool) DO NOTHING",
+      [tool, hash, json]);
+    const { rows: [changed] } = await this.pool.query(
+      `UPDATE tool_pins SET pending_hash = $2, pending_definition = $3, changed_at = now()
+       WHERE tool = $1 AND hash <> $2 AND pending_hash IS DISTINCT FROM $2 RETURNING tool`, [tool, hash, json]);
+    if (changed) {
+      await this.pool.query("SELECT pg_notify($1, 'pin')", [EVENTS]);
+    } else {
+      // The definition is back to the pinned one: nothing waits any more.
+      await this.pool.query(
+        `UPDATE tool_pins SET pending_hash = NULL, pending_definition = NULL, changed_at = NULL
+         WHERE tool = $1 AND hash = $2 AND pending_hash IS NOT NULL`, [tool, hash]);
+    }
+    const { rows: [pin] } = await this.pool.query("SELECT * FROM tool_pins WHERE tool = $1", [tool]);
+    return pinRow(pin);
+  }
+
+  async accept(tool: string, hash: string, by: string): Promise<Pin | undefined> {
+    const { rows: [pin] } = await this.pool.query(
+      `UPDATE tool_pins SET
+         hash = $2, definition = COALESCE(CASE WHEN pending_hash = $2 THEN pending_definition END, definition),
+         pending_hash = NULL, pending_definition = NULL, changed_at = NULL,
+         accepted_by = $3, accepted_at = now()
+       WHERE tool = $1 AND (pending_hash = $2 OR (pending_hash IS NULL AND hash = $2)) RETURNING *`,
+      [tool, hash, by]);
+    if (pin) await this.pool.query("SELECT pg_notify($1, 'pin')", [EVENTS]);
+    return pin ? pinRow(pin) : undefined;
+  }
+
+  async pins(): Promise<Pin[]> {
+    const { rows } = await this.pool.query("SELECT * FROM tool_pins ORDER BY tool");
+    return rows.map(pinRow);
+  }
+
   async overview(): Promise<Overview> {
     const since = "now() - interval '24 hours'";
     const [totals, hours, top, callers, pending] = await Promise.all([
@@ -517,4 +569,10 @@ export class Store {
       if (!set.size) this.waiters.delete(id);
     }
   }
+}
+
+function pinRow(row: Record<string, unknown>): Pin {
+  const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : null);
+  return { ...(row as unknown as Pin), first_seen: iso(row.first_seen)!, accepted_at: iso(row.accepted_at),
+    changed_at: iso(row.changed_at) };
 }
