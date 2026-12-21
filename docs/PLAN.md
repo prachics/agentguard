@@ -54,7 +54,7 @@ reason for the choice is given.
   `agentguard check` and the console list policy problems: a write with no argument
   schema, a schema without `additionalProperties: false`, unbounded strings, offered
   tools with no rule, pins never reviewed.
-- [ ] **8. Console.** Overview, Approvals, Activity, Tools (design below).
+- [x] **8. Console.** Overview, Approvals, Activity, Tools (design below).
 - [ ] **9. Show it.** A seed script for a demo without a model, screenshots, the
   injection suite run with each new layer alone, README led by the result.
 

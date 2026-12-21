@@ -82,7 +82,7 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
   // The first untrusted tool this session called, once it has: the session is then
   // tainted for good. Set when the call is forwarded, not when it returns, so a call
   // made while it runs is judged as tainted too.
-  let tainted: { tool: string; at: string } | undefined;
+  let tainted: { tool: string } | undefined;
   const server = new Server(
     { name: "agentguard", version: "0.1.0" },
     { capabilities: { tools: {} } },
@@ -139,7 +139,7 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
     let held: string | undefined;
     const after = policy.afterUntrusted(name);
     if (tainted && after) {
-      const source = `this session read untrusted content from ${tainted.tool} at ${tainted.at}`;
+      const source = `this session read untrusted content from ${tainted.tool}`;
       if (after === "deny") return refuse(`${name} may not run after ${source}`, undefined, "flow");
       held = `held because ${source}`;
     }
@@ -167,7 +167,7 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       let decided: Approval;
       try {
         const asked = await approvals.store.requestApproval({ tool: name, caller: caller.name,
-          ...(caller.role ? { role: caller.role } : {}), arguments: stored, ...(held ? { reason: held } : {}) },
+          ...(caller.role ? { role: caller.role } : {}), arguments: stored, session, ...(held ? { reason: held } : {}) },
           approvals.timeoutMs, approvals.maxPending ?? 5);
         approval = asked.id;
         decided = await approvals.store.waitForDecision(asked.id, approvals.timeoutMs, extra.signal);
@@ -206,7 +206,7 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       policy.refund(name, caller);
       return refuse("cancelled by the agent before it was forwarded", approval, "cancelled");
     }
-    if (!tainted && policy.untrusted(name)) tainted = { tool: name, at: new Date().toISOString() };
+    if (!tainted && policy.untrusted(name)) tainted = { tool: name };
     // Passing the signal on tells the upstream when the agent cancels a running call.
     const result = await target.upstream.client.callTool(
       { name: target.tool, arguments: request.params.arguments },

@@ -206,7 +206,7 @@ tools:
 - The taint is set when the untrusted call is forwarded, not when it returns, so a
   call made while it runs is judged as tainted too. A refused call does not taint.
 - The approver sees why: "held because this session read untrusted content from
-  web__fetch_url at 2026-12-21T14:03:11Z". Neither the reason nor the audit row copies
+  web__fetch_url", and the console shows what the session did before. Neither the reason nor the audit row copies
   the untrusted content itself.
 - A session is one agent connection (stdio, or one Streamable HTTP session). An agent
   that opens a new connection starts clean; a deployment that cannot trust its agent
@@ -355,3 +355,34 @@ npm run typecheck
 Without Postgres the database tests are skipped; `AGENTGUARD_REQUIRE_DB=1` makes
 that a failure. CI (`.github/workflows/ci.yml`) runs typecheck, the tests with a
 Postgres service and `AGENTGUARD_REQUIRE_DB=1`, and the build.
+
+## The console
+
+The console is a small web app in `web/` that the admin port serves once built:
+
+```bash
+npm install --prefix web
+npm run build:web
+# start the gateway with AGENTGUARD_ADMIN_KEYS set, then open http://127.0.0.1:3334/
+```
+
+Sign in with an admin key. The key stays in the tab (sessionStorage) and is sent as a
+Bearer token; nothing is stored on the server. Four pages:
+
+- **Approvals** opens first when anything is waiting. Each held call shows a countdown,
+  why it was held (approval rule, flow rule after an untrusted read, a new tool), the
+  arguments exactly as the agent wrote them, with hidden and bidi characters shown as
+  `⟨U+202E⟩` and a warning, and the session's earlier calls. Approvers decide with a
+  note; a call held by a flow rule needs a second press ("Approve anyway"). Keys: J/K to
+  move, A to approve, D to deny. Auditors see the same page without buttons.
+- **Activity** is the audit log with filters (outcome, tool, caller, session, layer) kept
+  in the URL, live rows as they happen, a drawer with the masked arguments and the "gate
+  trace" of which layer decided, and the hash chain's status.
+- **Tools** lists definitions that changed since they were pinned, side by side, with
+  "Accept new definition", a dry run ("Try a call"), the lint findings and every rule.
+- **Overview** shows the last 24 hours: allowed, refused, waiting, refusals by layer,
+  the most refused tools and the callers.
+
+The page updates live from `GET /admin/events`. For work on the console itself,
+`npm run demo` seeds a demo database and serves on port 3334, and `npm run dev --prefix web`
+serves the console with hot reload against it.
