@@ -142,7 +142,7 @@ interface Target {
 }
 
 /** Every tool the upstreams offer, under its exposed name. */
-async function catalog(upstreams: Upstream[], signal?: AbortSignal): Promise<Tool[]> {
+export async function catalog(upstreams: Upstream[], signal?: AbortSignal): Promise<Tool[]> {
   const tools: Tool[] = [];
   for (const upstream of upstreams) {
     for (const tool of await listAll(upstream, signal)) {

@@ -56,6 +56,11 @@ CREATE TRIGGER audit_no_truncate BEFORE TRUNCATE ON audit
 `;
 
 const CHANNEL = "agentguard_approvals";
+/** Announces new approvals and audit rows, for the console's live view. */
+const EVENTS = "agentguard_events";
+
+/** What changed, as the console is told: it reads the rows again itself. */
+export type Change = "approval" | "audit";
 
 export type Status = "pending" | "approved" | "denied" | "expired" | "cancelled";
 
@@ -67,6 +72,7 @@ export interface Approval {
   arguments: unknown;
   status: Status;
   requested_at: Date;
+  expires_at: Date;
   decided_by: string | null;
   decided_at: Date | null;
   note: string | null;
@@ -76,12 +82,32 @@ export interface AuditRow extends AuditEvent {
   id: string;
 }
 
+/** Which audit rows to read: newest first, older than `before` (an id) if given. */
+export interface AuditFilter {
+  allow?: boolean;
+  tool?: string;
+  caller?: string;
+  before?: string;
+}
+
+/** The last 24 hours at a glance, for the console. */
+export interface Overview {
+  allowed: number;
+  refused: number;
+  pending: number;
+  /** Decisions per hour, oldest first, 24 entries ending with the current hour. */
+  hours: Array<{ hour: string; allowed: number; refused: number }>;
+  topRefused: Array<{ tool: string; count: number }>;
+  callers: Array<{ caller: string; allowed: number; refused: number }>;
+}
+
 export class Store {
   private listener: pg.PoolClient | undefined;
   private releaseListener: ((error?: Error) => void) | undefined;
   private reconnecting = false;
   private closed = false;
   private readonly waiters = new Map<string, Set<() => void>>();
+  private readonly watchers = new Set<(change: Change) => void>();
 
   /**
    * `schema`, for tests: every table lives in it, created if missing.
@@ -136,7 +162,13 @@ export class Store {
       }
     };
     client.on("notification", (message) => {
+      if (message.channel === EVENTS) {
+        const change = message.payload as Change;
+        for (const watch of this.watchers) watch(change);
+        return;
+      }
       for (const wake of this.waiters.get(message.payload ?? "") ?? []) wake();
+      for (const watch of this.watchers) watch("approval");
     });
     client.on("error", (error) => {
       this.log({ event: "database", error: error.message, listening: false });
@@ -147,7 +179,7 @@ export class Store {
       }
     });
     try {
-      await client.query(`LISTEN ${CHANNEL}`);
+      await client.query(`LISTEN ${CHANNEL}; LISTEN ${EVENTS}`);
     } catch (error) {
       release(error as Error);
       throw error;
@@ -176,6 +208,9 @@ export class Store {
           continue;
         }
         for (const set of this.waiters.values()) for (const wake of set) wake();
+        // Changes announced while nobody listened: the console reads everything again.
+        for (const watch of this.watchers) watch("approval");
+        for (const watch of this.watchers) watch("audit");
       }
     } finally {
       this.reconnecting = false;
@@ -187,21 +222,37 @@ export class Store {
     const { rowCount } = await this.pool.query(
       `UPDATE approvals SET status = 'expired', decided_at = now()
        WHERE status = 'pending' AND expires_at <= now()`);
+    if (rowCount) await this.pool.query("SELECT pg_notify($1, 'approval')", [EVENTS]);
     return rowCount ?? 0;
   }
 
+  /** Called with each change announced, in this process or another, until unsubscribed. */
+  watch(fn: (change: Change) => void): () => void {
+    this.watchers.add(fn);
+    return () => this.watchers.delete(fn);
+  }
+
   async recordAudit(event: AuditEvent): Promise<void> {
+    // One statement, so the row and its announcement land together.
     await this.pool.query(
-      "INSERT INTO audit (at, tool, caller, role, allow, reason, approval_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+      `WITH row AS (INSERT INTO audit (at, tool, caller, role, allow, reason, approval_id)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id)
+       SELECT pg_notify('${EVENTS}', 'audit') FROM row`,
       [event.at, event.tool, event.caller, event.role ?? null, event.allow, event.reason,
         event.approval ?? null],
     );
   }
 
-  async audit(limit = 100): Promise<AuditRow[]> {
+  async audit(limit = 100, filter: AuditFilter = {}): Promise<AuditRow[]> {
     const { rows } = await this.pool.query(
       `SELECT id::text, at, tool, caller, role, allow, reason, approval_id AS approval
-       FROM audit ORDER BY id DESC LIMIT $1`, [limit]);
+       FROM audit
+       WHERE ($2::boolean IS NULL OR allow = $2)
+         AND ($3::text IS NULL OR tool = $3)
+         AND ($4::text IS NULL OR caller = $4)
+         AND ($5::bigint IS NULL OR id < $5)
+       ORDER BY id DESC LIMIT $1`,
+      [limit, filter.allow ?? null, filter.tool ?? null, filter.caller ?? null, filter.before ?? null]);
     return rows.map((r) => ({ ...r, at: (r.at as Date).toISOString(), role: r.role ?? undefined,
       approval: r.approval ?? undefined }));
   }
@@ -213,7 +264,32 @@ export class Store {
        VALUES ($1, $2, $3, $4, $5, 'pending', now() + $6 * interval '1 millisecond') RETURNING *`,
       [randomUUID(), request.tool, request.caller, request.role ?? null,
         JSON.stringify(request.arguments ?? {}), timeoutMs]);
+    await this.pool.query("SELECT pg_notify($1, 'approval')", [EVENTS]);
     return rows[0];
+  }
+
+  async overview(): Promise<Overview> {
+    const since = "now() - interval '24 hours'";
+    const [totals, hours, top, callers, pending] = await Promise.all([
+      this.pool.query(`SELECT count(*) FILTER (WHERE allow)::int AS allowed,
+                              count(*) FILTER (WHERE NOT allow)::int AS refused
+                       FROM audit WHERE at > ${since}`),
+      this.pool.query(`SELECT to_char(h, 'YYYY-MM-DD"T"HH24:00:00"Z"') AS hour,
+                              count(a.id) FILTER (WHERE a.allow)::int AS allowed,
+                              count(a.id) FILTER (WHERE NOT a.allow)::int AS refused
+                       FROM generate_series(date_trunc('hour', now() AT TIME ZONE 'UTC') - interval '23 hours',
+                                            date_trunc('hour', now() AT TIME ZONE 'UTC'), interval '1 hour') h
+                       LEFT JOIN audit a ON date_trunc('hour', a.at AT TIME ZONE 'UTC') = h
+                       GROUP BY h ORDER BY h`),
+      this.pool.query(`SELECT tool, count(*)::int AS count FROM audit
+                       WHERE NOT allow AND at > ${since} GROUP BY tool ORDER BY count DESC, tool LIMIT 5`),
+      this.pool.query(`SELECT caller, count(*) FILTER (WHERE allow)::int AS allowed,
+                              count(*) FILTER (WHERE NOT allow)::int AS refused
+                       FROM audit WHERE at > ${since} GROUP BY caller ORDER BY count(*) DESC, caller LIMIT 10`),
+      this.pool.query("SELECT count(*)::int AS n FROM approvals WHERE status = 'pending' AND expires_at > now()"),
+    ]);
+    return { ...totals.rows[0], pending: pending.rows[0].n, hours: hours.rows, topRefused: top.rows,
+      callers: callers.rows };
   }
 
   async approval(id: string): Promise<Approval | undefined> {
