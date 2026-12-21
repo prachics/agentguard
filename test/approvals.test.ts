@@ -247,6 +247,19 @@ describe("writing decisions down", () => {
   });
 });
 
+describe("approvals and the secret guard", () => {
+  dbIt("stores arguments masked, so an approver never sees a secret the tool will get", async () => {
+    const { agent, files } = await agentThroughGateway(RULES, { name: "ci" }, undefined,
+      { store, timeoutMs: 5_000 }, { secrets: { arguments: "off", results: "off" } });
+    const call = agent.callTool({ name: "files__write_file",
+      arguments: { path: "notes/a", text: "AKIAIOSFODNN7EXAMPLE" } });
+    const decided = await decideWhenAsked("approved", "alice");
+    expect(decided!.arguments).toEqual({ path: "notes/a", text: "[masked: aws_key]" });
+    await call;
+    expect(files.calls).toEqual(['write_file notes/a "AKIAIOSFODNN7EXAMPLE"']);
+  });
+});
+
 describe("the admin API", () => {
   const APPROVER = "p".repeat(24);
   const AUDITOR = "q".repeat(24);

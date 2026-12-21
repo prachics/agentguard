@@ -14,6 +14,7 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Caller, Policy } from "./policy.js";
+import { describe as describeSecrets, findSecrets, maskSecrets, TooLargeToScan } from "./secrets.js";
 import type { Approval, Store } from "./store.js";
 import type { Upstream } from "./upstream.js";
 
@@ -39,10 +40,23 @@ export interface Approvals {
   timeoutMs: number;
 }
 
+/** The secret guard's settings (config `secrets`); without them nothing is scanned. */
+export interface SecretGuard {
+  arguments: "refuse" | "off";
+  results: "mask" | "off";
+}
+
+export interface GatewayOptions {
+  secrets?: SecretGuard;
+  /** Told what was masked in a result: detector names and paths, never the values. */
+  log?: (event: object) => void;
+}
+
 /** One gateway per agent connection, for one caller: what it lists and allows
  * depends on who is asking. */
 export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audit = () => {},
-  caller: Caller = { name: "local" }, approvals?: Approvals): Server {
+  caller: Caller = { name: "local" }, approvals?: Approvals, options: GatewayOptions = {}): Server {
+  const { secrets, log = () => {} } = options;
   const server = new Server(
     { name: "agentguard", version: "0.1.0" },
     { capabilities: { tools: {} } },
@@ -71,6 +85,21 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
 
     const decision = policy.decide(name, request.params.arguments, caller);
     if (!decision.allow) return refuse(decision.reason);
+    // Arguments are scanned whenever the guard is on: masked before they are stored
+    // for an approver, refused outright when the guard says so.
+    let stored: unknown = request.params.arguments ?? {};
+    if (secrets) {
+      try {
+        if (secrets.arguments === "refuse") {
+          const found = findSecrets(request.params.arguments ?? {});
+          if (found.length) return refuse(`${describeSecrets(found)}; AgentGuard does not pass secrets to tools`);
+        }
+        stored = maskSecrets(stored, "arguments").value;
+      } catch (error) {
+        if (error instanceof TooLargeToScan) return refuse(`the arguments are too large to scan for secrets`);
+        throw error;
+      }
+    }
     // A rule may outlive the tool it names: forward only what the upstream offers now.
     let target: Target | undefined;
     try {
@@ -89,7 +118,7 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       let decided: Approval;
       try {
         const asked = await approvals.store.requestApproval({ tool: name, caller: caller.name,
-          ...(caller.role ? { role: caller.role } : {}), arguments: request.params.arguments ?? {} },
+          ...(caller.role ? { role: caller.role } : {}), arguments: stored },
           approvals.timeoutMs);
         approval = asked.id;
         decided = await approvals.store.waitForDecision(asked.id, approvals.timeoutMs, extra.signal);
@@ -118,8 +147,20 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       { name: target.tool, arguments: request.params.arguments },
       undefined,
       { signal: extra.signal },
-    );
-    return result as CallToolResult;
+    ) as CallToolResult;
+    if (secrets?.results !== "mask") return result;
+    try {
+      const { value, findings } = maskSecrets(result, "result");
+      if (findings.length) {
+        log({ event: "masked", tool: name, caller: caller.name,
+          found: findings.map((f) => `${f.detector} at ${f.path}`) });
+      }
+      return value;
+    } catch (error) {
+      if (!(error instanceof TooLargeToScan)) throw error;
+      // Not scanned, so not shown: the call has run, but its output is withheld.
+      return refusal(name, "the tool ran, but its output is too large to scan for secrets and was withheld");
+    }
   });
 
   return server;

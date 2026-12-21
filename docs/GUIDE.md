@@ -159,6 +159,29 @@ Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` an
   TypeScript SDK), so the approval timeout should be shorter, or the agent's longer.
   Progress notifications that would keep a waiting request alive are not sent yet.
 
+## The secret guard
+
+```yaml
+secrets: {arguments: refuse, results: mask}   # the defaults; either can be "off"
+```
+
+Built-in detectors find private keys, AWS access keys, GitHub, Slack and Stripe-style
+tokens, LLM API keys, JSON Web Tokens and card numbers (13 to 19 digits that pass the
+Luhn check) anywhere in a value's strings, keys included.
+
+- **Arguments:** a call whose arguments carry one is refused, after the rule, role and
+  schema checks: "arguments.body carries what looks like a card number".
+- **Results:** what a tool returns has each match replaced by `[masked: stripe_key]`
+  before the agent reads it (`data` and `blob` fields, which hold binary content,
+  are not scanned). The agent cannot leak what it never saw.
+- **Approvals:** arguments are stored masked, so an approver never sees the secret.
+- Only a detector's name and the JSON path are logged: never the value, part of it,
+  its length or a hash of it. More than a million characters is not scanned: the call
+  is refused, or its output withheld.
+- **Limit:** a pattern cannot see a secret that has been encoded (base64, split,
+  spelt out), and an injected agent can be told to encode one. Argument schemas and
+  flow rules are what stop that; this guard catches plain-text leaks and accidents.
+
 ## Worked example: IncidentIQ's tools
 
 [`examples/incidentiq/`](examples/incidentiq/) puts the tools of
