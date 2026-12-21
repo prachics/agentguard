@@ -11,6 +11,7 @@ tools:
   mail__send_email:
     allow: true
     kind: write
+    approval: false
     args:
       properties:
         to: {type: string, pattern: "^[A-Za-z0-9._%+-]+@acme\\.example$"}
@@ -30,6 +31,7 @@ tools:
   files__write_file:
     allow: true
     kind: write
+    approval: false
     args:
       properties:
         path: {type: string, pattern: "^notes/(?!(contracts|secrets)\\.md$)[\\w.-]+\\.md$"}

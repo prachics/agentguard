@@ -51,8 +51,31 @@ const { values } = parseArgs({
     http: { type: "string" },
     role: { type: "string" },   // the stdio caller's role; HTTP callers get theirs from their key
     admin: { type: "string" },  // the admin API's port: approvals and the audit log
+    "verify-audit": { type: "boolean" },  // check the audit log's hash chain, print it, exit
   },
 });
+
+if (values["verify-audit"]) {
+  const url = process.env.AGENTGUARD_DATABASE_URL;
+  if (!url) {
+    log({ event: "failed", error: "--verify-audit needs AGENTGUARD_DATABASE_URL" });
+    process.exit(1);
+  }
+  const checking = Store.connect(url, undefined, log);
+  try {
+    await checking.open();
+    const report = await checking.verifyAudit();
+    process.stdout.write(`${JSON.stringify(report)}\n`);
+    process.stderr.write(report.ok
+      ? `The audit log's chain is intact: ${report.rows - report.unchained} chained rows.\n`
+      : `The audit log's chain is broken at row ${report.brokenAt}: it or a row before it was changed.\n`);
+    await checking.close();
+    process.exit(report.ok ? 0 : 2);
+  } catch (error) {
+    log({ event: "failed", error: String(error) });
+    process.exit(1);
+  }
+}
 
 // Over stdio, stdin is read from the start, so the agent closing it is noticed while
 // upstreams are still starting; what it sends meanwhile waits here for the transport.
@@ -109,7 +132,8 @@ async function start(): Promise<void> {
     await store?.recordAudit(event);
   };
   const gatewayOptions = { secrets: config.secrets, log };
-  const approvals = store ? { store, timeoutMs: config.approvals.timeout_seconds * 1000 } : undefined;
+  const approvals = store ? { store, timeoutMs: config.approvals.timeout_seconds * 1000,
+    maxPending: config.approvals.max_pending_per_caller } : undefined;
   if (store && adminKeys && values.admin !== undefined) {
     // The console's build sits beside src/ and dist/ alike.
     const consoleDir = fileURLToPath(new URL("../web/dist/", import.meta.url));

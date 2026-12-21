@@ -25,7 +25,7 @@ const Rate = z
   })
   .strict();
 
-// `kind` is recorded but not yet acted on.
+// A write must say whether it waits for a person: forgetting is a configuration error.
 const ToolRule = z
   .object({
     allow: z.boolean(),
@@ -40,6 +40,10 @@ const ToolRule = z
   })
   .strict()
   .superRefine((rule, ctx) => {
+    if (rule.kind === "write" && rule.allow && rule.approval === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["approval"],
+        message: "a write rule must say approval: true (held for a person) or approval: false" });
+    }
     if (rule.args === undefined) return;
     try {
       compileArgs(rule.args);
@@ -59,6 +63,9 @@ export const ConfigSchema = z
         // How long a held call waits for a decision. MCP clients give up on a request
         // after their own timeout (60 s by default in the TypeScript SDK).
         timeout_seconds: z.number().positive().max(3600).default(55),
+        // Calls one caller may have waiting at once, so an injected agent cannot bury
+        // the real one under a flood of requests.
+        max_pending_per_caller: z.number().int().min(1).max(1000).default(5),
       })
       .strict()
       .default({}),

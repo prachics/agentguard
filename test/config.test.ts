@@ -22,6 +22,7 @@ tools:
   files__write_file:
     allow: true
     kind: write
+    approval: false
     roles: [writer]
     args: {properties: {path: {type: string, pattern: "^notes/"}}, required: [path]}
     rate: {per_minute: 10, burst: 2}
@@ -33,6 +34,9 @@ tools:
     ["an unknown key", "servers: {}\nrules: {}"],
     ["a server name that would break tool names", "servers:\n  Files_Server: {command: node}"],
     ["a rule without its kind", "servers: {}\ntools:\n  files__read_file: {allow: true}"],
+    ["a write that does not say whether it needs approval",
+      "servers: {}\ntools:\n  f__x: {allow: true, kind: write}"],
+    ["a pending-approval cap of zero", "servers: {}\napprovals: {max_pending_per_caller: 0}"],
     ["a server with neither command nor url", "servers:\n  files: {}"],
     ["arguments that are not a JSON Schema",
       "servers: {}\ntools:\n  f__x: {allow: true, kind: read, args: {properties: {p: {patern: x}}}}"],

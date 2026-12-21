@@ -6,9 +6,15 @@
 import { Ajv, type ValidateFunction } from "ajv";
 import type { Rule } from "./config.js";
 
+/** Which check decided a call: shown in the audit log and the console. */
+export type Layer = "rule" | "role" | "schema" | "secret" | "flow" | "pin" | "upstream" | "approval" | "rate"
+  | "audit" | "cancelled";
+
 export interface Decision {
   allow: boolean;
   reason: string;
+  /** The check that refused it; absent on an allow. */
+  layer?: Layer;
 }
 
 /** Who is calling: an API key's name and role over HTTP, the --role given over stdio. */
@@ -54,17 +60,17 @@ export class Policy {
   /** Everything but the rate limit, which only a call about to be forwarded uses up. */
   decide(tool: string, args: unknown, caller: Caller): Decision {
     const rule = this.rules[tool];
-    if (!rule) return { allow: false, reason: `no rule for ${tool}; denied by default` };
-    if (!rule.allow) return { allow: false, reason: `${tool} is denied by policy` };
+    if (!rule) return { allow: false, reason: `no rule for ${tool}; denied by default`, layer: "rule" };
+    if (!rule.allow) return { allow: false, reason: `${tool} is denied by policy`, layer: "rule" };
     if (!this.hasRole(rule, caller)) {
       const who = caller.role ? `role ${caller.role}` : "a caller without a role";
-      return { allow: false, reason: `${who} may not call ${tool}` };
+      return { allow: false, reason: `${who} may not call ${tool}`, layer: "role" };
     }
     const validate = this.validators.get(tool);
     if (validate && !validate(args ?? {})) {
       const [error] = validate.errors ?? [];
       const where = `arguments${(error?.instancePath ?? "").replaceAll("/", ".")}`;
-      return { allow: false, reason: `${where} ${error?.message ?? "are not allowed"}` };
+      return { allow: false, reason: `${where} ${error?.message ?? "are not allowed"}`, layer: "schema" };
     }
     return { allow: true, reason: `${tool} is allowed (${rule.kind})` };
   }
@@ -89,7 +95,7 @@ export class Policy {
       const wait = Math.ceil((1 - bucket.tokens) / perSecond);
       return { allow: false,
         reason: `${caller.name} reached the limit of ${rate.per_minute} calls a minute to ${tool}; ` +
-          `try again in ${wait} s` };
+          `try again in ${wait} s`, layer: "rate" };
     }
     bucket.tokens -= 1;
     return { allow: true, reason: "within its rate limit" };

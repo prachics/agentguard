@@ -52,6 +52,7 @@ tools:
   files__write_file:
     allow: true
     kind: write
+    approval: false                        # a write must say: true holds it for a person
     roles: [writer]                        # only callers with this role
     args:                                  # a JSON Schema for the arguments
       properties:
@@ -158,6 +159,30 @@ Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` an
 - MCP clients give up on a request after their own timeout (60 s by default in the
   TypeScript SDK), so the approval timeout should be shorter, or the agent's longer.
   Progress notifications that would keep a waiting request alive are not sent yet.
+- A caller may have at most `approvals.max_pending_per_caller` calls waiting (5 by
+  default); the next is refused, so an injected agent cannot bury the real request
+  under a flood of them. Each caller is counted apart.
+- A write rule must say `approval: true` or `approval: false`: a write that is
+  forwarded unheld is a choice written down, not a default.
+
+### What an audit row holds
+
+Each row records the tool, caller, role, decision and reason, and also: the session
+(one per agent connection), the `layer` that refused it (`rule`, `role`, `schema`,
+`secret`, `flow`, `pin`, `upstream`, `approval`, `rate`, `audit`, `cancelled`), and the
+arguments with secrets masked (over 8,000 characters of JSON, a preview).
+
+Rows are **hash-chained**: each row's `hash` is SHA-256 of the previous row's hash and
+its own content as canonical JSON. The triggers stop the gateway from changing a row;
+the chain shows if anyone else did (the tables' owner can disable triggers):
+
+```bash
+npx tsx src/cli.ts --verify-audit   # prints the report; exits 2 if the chain is broken
+```
+
+The console shows the same check (`GET /admin/audit/verify`). Rows removed from the
+*end* leave a shorter chain that still verifies: keep the reported `head` hash
+somewhere else (a ticket, a daily log line) to notice that too.
 
 ## The secret guard
 

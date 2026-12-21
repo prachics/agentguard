@@ -13,9 +13,10 @@ import {
   ListToolsRequestSchema,
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
-import type { Caller, Policy } from "./policy.js";
+import { randomUUID } from "node:crypto";
+import type { Caller, Layer, Policy } from "./policy.js";
 import { describe as describeSecrets, findSecrets, maskSecrets, TooLargeToScan } from "./secrets.js";
-import type { Approval, Store } from "./store.js";
+import { type Approval, type Store, TooManyPending } from "./store.js";
 import type { Upstream } from "./upstream.js";
 
 export const SEPARATOR = "__";
@@ -29,7 +30,16 @@ export interface AuditEvent {
   at: string;
   /** The approval the decision was made on, for tools that need one. */
   approval?: string;
+  /** The agent connection the call came on: one gateway, one session. */
+  session?: string;
+  /** The check that refused the call. */
+  layer?: Layer;
+  /** The call's arguments, secrets masked, at most AUDIT_ARGUMENTS_MAX characters of JSON. */
+  arguments?: unknown;
 }
+
+/** Longer arguments are kept as a preview only. */
+export const AUDIT_ARGUMENTS_MAX = 8_000;
 
 /** Writes a decision down. A call is forwarded only once its decision is written. */
 export type Audit = (event: AuditEvent) => unknown;
@@ -38,6 +48,8 @@ export type Audit = (event: AuditEvent) => unknown;
 export interface Approvals {
   store: Store;
   timeoutMs: number;
+  /** Calls one caller may have waiting at once; more are refused (default 5). */
+  maxPending?: number;
 }
 
 /** The secret guard's settings (config `secrets`); without them nothing is scanned. */
@@ -57,6 +69,7 @@ export interface GatewayOptions {
 export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audit = () => {},
   caller: Caller = { name: "local" }, approvals?: Approvals, options: GatewayOptions = {}): Server {
   const { secrets, log = () => {} } = options;
+  const session = randomUUID();
   const server = new Server(
     { name: "agentguard", version: "0.1.0" },
     { capabilities: { tools: {} } },
@@ -69,22 +82,24 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<CallToolResult> => {
     const name = request.params.name;
-    const write = (allow: boolean, reason: string, approval?: string) =>
+    const recorded = forAudit(request.params.arguments);
+    const write = (allow: boolean, reason: string, approval?: string, layer?: Layer) =>
       audit({ tool: name, caller: caller.name, ...(caller.role ? { role: caller.role } : {}),
-        allow, reason, at: new Date().toISOString(), ...(approval ? { approval } : {}) });
-    const refuse = async (reason: string, approval?: string): Promise<CallToolResult> => {
+        allow, reason, at: new Date().toISOString(), ...(approval ? { approval } : {}), session,
+        ...(layer ? { layer } : {}), arguments: recorded });
+    const refuse = async (reason: string, approval?: string, layer: Layer = "rule"): Promise<CallToolResult> => {
       try {
-        await write(false, reason, approval);
+        await write(false, reason, approval, layer);
       } catch {
         // Refused either way; a refusal is not held back by the audit log.
       }
       return refusal(name, reason);
     };
     // The agent may cancel while the tool list is fetched; a write must not run after that.
-    const cancelled = () => refuse("cancelled by the agent before it was forwarded");
+    const cancelled = () => refuse("cancelled by the agent before it was forwarded", undefined, "cancelled");
 
     const decision = policy.decide(name, request.params.arguments, caller);
-    if (!decision.allow) return refuse(decision.reason);
+    if (!decision.allow) return refuse(decision.reason, undefined, decision.layer);
     // Arguments are scanned whenever the guard is on: masked before they are stored
     // for an approver, refused outright when the guard says so.
     let stored: unknown = request.params.arguments ?? {};
@@ -92,11 +107,15 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       try {
         if (secrets.arguments === "refuse") {
           const found = findSecrets(request.params.arguments ?? {});
-          if (found.length) return refuse(`${describeSecrets(found)}; AgentGuard does not pass secrets to tools`);
+          if (found.length) {
+            return refuse(`${describeSecrets(found)}; AgentGuard does not pass secrets to tools`, undefined, "secret");
+          }
         }
         stored = maskSecrets(stored, "arguments").value;
       } catch (error) {
-        if (error instanceof TooLargeToScan) return refuse(`the arguments are too large to scan for secrets`);
+        if (error instanceof TooLargeToScan) {
+          return refuse("the arguments are too large to scan for secrets", undefined, "secret");
+        }
         throw error;
       }
     }
@@ -106,41 +125,48 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       target = await resolve(upstreams, name, extra.signal);
     } catch (error) {
       if (extra.signal.aborted) return cancelled();
-      return refuse(`could not list the upstream's tools: ${message(error)}`);
+      return refuse(`could not list the upstream's tools: ${message(error)}`, undefined, "upstream");
     }
-    if (!target) return refuse("no upstream offers a tool of that name");
+    if (!target) return refuse("no upstream offers a tool of that name", undefined, "upstream");
     if (extra.signal.aborted) return cancelled();
 
     let reason = decision.reason;
     let approval: string | undefined;
     if (policy.needsApproval(name)) {
-      if (!approvals) return refuse(`${name} needs an approval, and approvals are not set up`);
+      if (!approvals) return refuse(`${name} needs an approval, and approvals are not set up`, undefined, "approval");
       let decided: Approval;
       try {
         const asked = await approvals.store.requestApproval({ tool: name, caller: caller.name,
           ...(caller.role ? { role: caller.role } : {}), arguments: stored },
-          approvals.timeoutMs);
+          approvals.timeoutMs, approvals.maxPending ?? 5);
         approval = asked.id;
         decided = await approvals.store.waitForDecision(asked.id, approvals.timeoutMs, extra.signal);
       } catch (error) {
-        return refuse(`approvals are unavailable: ${message(error)}`, approval);
+        if (error instanceof TooManyPending) {
+          return refuse(`${caller.name} already has ${error.pending} calls waiting for approval; ` +
+            "wait until they are decided", undefined, "approval");
+        }
+        return refuse(`approvals are unavailable: ${message(error)}`, approval, "approval");
       }
-      if (decided.status !== "approved") return refuse(unapproved(decided, approvals.timeoutMs), approval);
-      if (extra.signal.aborted) return refuse("cancelled by the agent after it was approved", approval);
+      if (decided.status !== "approved") {
+        return refuse(unapproved(decided, approvals.timeoutMs), approval,
+          decided.status === "cancelled" ? "cancelled" : "approval");
+      }
+      if (extra.signal.aborted) return refuse("cancelled by the agent after it was approved", approval, "cancelled");
       reason = `approved by ${decided.decided_by}`;
     }
     // Last, so that only calls about to be forwarded use up the allowance.
     const admitted = policy.admit(name, caller);
-    if (!admitted.allow) return refuse(admitted.reason, approval);
+    if (!admitted.allow) return refuse(admitted.reason, approval, "rate");
     try {
       await write(true, reason, approval);
     } catch (error) {
       policy.refund(name, caller);           // not forwarded, so not counted
-      return refuse(`the decision could not be written to the audit log: ${message(error)}`, approval);
+      return refuse(`the decision could not be written to the audit log: ${message(error)}`, approval, "audit");
     }
     if (extra.signal.aborted) {              // cancelled while the allow was being written
       policy.refund(name, caller);
-      return refuse("cancelled by the agent before it was forwarded", approval);
+      return refuse("cancelled by the agent before it was forwarded", approval, "cancelled");
     }
     // Passing the signal on tells the upstream when the agent cancels a running call.
     const result = await target.upstream.client.callTool(
@@ -164,6 +190,20 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
   });
 
   return server;
+}
+
+/** Arguments as the audit log keeps them: secrets masked whatever the guard's
+ * settings, and a long value cut to a preview. */
+function forAudit(args: unknown): unknown {
+  let masked: unknown;
+  try {
+    masked = maskSecrets(args ?? {}, "arguments").value;
+  } catch {
+    return { omitted: "too large to scan for secrets" };
+  }
+  const json = JSON.stringify(masked);
+  if (json.length <= AUDIT_ARGUMENTS_MAX) return masked;
+  return { truncated: true, characters: json.length, preview: json.slice(0, AUDIT_ARGUMENTS_MAX) };
 }
 
 function unapproved(decided: Approval, timeoutMs: number): string {
