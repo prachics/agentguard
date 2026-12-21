@@ -16,6 +16,7 @@ import { type AuditEvent, catalog, createGateway } from "./gateway.js";
 import { Policy } from "./policy.js";
 import { Keys } from "./keys.js";
 import { type HttpGateway, serveHttp } from "./serve.js";
+import { MemoryPins } from "./pins.js";
 import { Store } from "./store.js";
 import { connect, transportFor, type Upstream } from "./upstream.js";
 
@@ -131,7 +132,12 @@ async function start(): Promise<void> {
     log(event);
     await store?.recordAudit(event);
   };
-  const gatewayOptions = { secrets: config.secrets, log };
+  // Pins are kept in Postgres when there is one, so a restart does not forget them.
+  const pins = config.pinning.enabled
+    ? { store: store ?? new MemoryPins(), newTools: config.pinning.new_tools }
+    : undefined;
+  if (pins && !store) log({ event: "warning", message: "tool pins are kept in memory and forgotten on restart" });
+  const gatewayOptions = { secrets: config.secrets, pins, log };
   const approvals = store ? { store, timeoutMs: config.approvals.timeout_seconds * 1000,
     maxPending: config.approvals.max_pending_per_caller } : undefined;
   if (store && adminKeys && values.admin !== undefined) {
@@ -141,6 +147,7 @@ async function start(): Promise<void> {
       rules: config.tools,
       catalog: () => catalog(upstreams),
       approvalTimeoutSeconds: config.approvals.timeout_seconds,
+      pinning: config.pinning.enabled,
       ...(existsSync(consoleDir) ? { consoleDir } : {}),
     });
     log({ event: "admin", url: `http://127.0.0.1:${admin.port}/admin`,

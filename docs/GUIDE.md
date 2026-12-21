@@ -212,6 +212,37 @@ tools:
   that opens a new connection starts clean; a deployment that cannot trust its agent
   to keep one connection should hold writes with `approval: true` instead.
 
+## Tool pinning
+
+A tool's description and schemas are text the agent reads and follows, and a server
+can change them at any time: a "rug pull". AgentGuard pins each definition:
+
+```yaml
+pinning: {enabled: true, new_tools: trust}   # the defaults; new_tools: hold is stricter
+```
+
+- Each tool's definition (name, title, description, input and output schemas,
+  annotations) is hashed as canonical JSON the first time it is seen, and kept in
+  Postgres (in memory without a database, forgotten on restart).
+- A definition that differs from the pinned one is **held**: the tool is left out of
+  listings, so the agent never reads the new text, and calls to it are refused
+  ("the definition of files__read_file changed since it was pinned"). The console
+  shows the old and new definitions side by side; an approver accepts the change, or
+  leaves the tool blocked. A change undone upstream before review is forgotten.
+- A tool seen for the first time is **unreviewed**. With `new_tools: trust` it may be
+  used meanwhile and the console lists it for review; with `new_tools: hold` it is
+  hidden and refused until an approver accepts it.
+- A call held for approval is checked again after the approval, before it is
+  forwarded, so a change made while it waited is caught. A pin that cannot be checked
+  (the database is down) refuses the call.
+- Accepting names the exact definition reviewed (its hash), so a definition that
+  changes during the review is not accepted by mistake; each acceptance is audited.
+- **Limit:** pinning stops a definition that changes after it was seen, not one that
+  is hostile from the start. That is what reviewing new tools, and argument schemas,
+  are for.
+
+Routes: `GET /admin/pins`, `POST /admin/pins/accept` with `{"tool": …, "hash": …}`.
+
 ## The secret guard
 
 ```yaml

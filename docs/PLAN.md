@@ -45,8 +45,8 @@ reason for the choice is given.
   else's text; `after_untrusted: approve | deny` marks a tool that must not run on that
   text's say-so. The session is tainted when the untrusted call is forwarded; the
   reason names the tool and audit row, never the content.
-- [ ] **6. Tool pinning.** Each tool's definition (description, schemas, annotations)
-  is hashed. A new tool is "never reviewed" until an approver accepts it; a changed
+- [x] **6. Tool pinning.** Each tool's definition (description, schemas, annotations)
+  is hashed. A new tool is "unreviewed" until an approver accepts it; a changed
   one is hidden and refused until an approver accepts the change; checked again after
   an approval, before forwarding. Documented limit: it stops a later change, not a
   description that is hostile from the start.

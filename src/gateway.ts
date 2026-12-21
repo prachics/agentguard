@@ -15,6 +15,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "node:crypto";
 import type { Caller, Layer, Policy } from "./policy.js";
+import { definitionHash, pinned, type Pinning, verdict } from "./pins.js";
 import { describe as describeSecrets, findSecrets, maskSecrets, TooLargeToScan } from "./secrets.js";
 import { type Approval, type Store, TooManyPending } from "./store.js";
 import type { Upstream } from "./upstream.js";
@@ -60,6 +61,8 @@ export interface SecretGuard {
 
 export interface GatewayOptions {
   secrets?: SecretGuard;
+  /** Tool pinning (src/pins.ts); without it definitions are not checked. */
+  pins?: Pinning;
   /** Told what was masked in a result: detector names and paths, never the values. */
   log?: (event: object) => void;
 }
@@ -68,7 +71,13 @@ export interface GatewayOptions {
  * depends on who is asking. */
 export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audit = () => {},
   caller: Caller = { name: "local" }, approvals?: Approvals, options: GatewayOptions = {}): Server {
-  const { secrets, log = () => {} } = options;
+  const { secrets, pins, log = () => {} } = options;
+  /** Whether the tool's definition, as the upstream offers it now, may be used. */
+  const checkPin = async (tool: Tool) => {
+    if (!pins) return { allow: true as const };
+    const definition = pinned(tool, tool.name);
+    return verdict(await pins.store.see(tool.name, definitionHash(definition), definition), pins.newTools);
+  };
   const session = randomUUID();
   // The first untrusted tool this session called, once it has: the session is then
   // tainted for good. Set when the call is forwarded, not when it returns, so a call
@@ -80,8 +89,11 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
-    const tools = await catalog(upstreams, extra.signal);
-    return { tools: tools.filter((t) => policy.visible(t.name, caller)) };
+    const tools = (await catalog(upstreams, extra.signal)).filter((t) => policy.visible(t.name, caller));
+    if (!pins) return { tools };
+    // A tool whose definition changed is not offered: its new description is not read.
+    const verdicts = await Promise.all(tools.map(checkPin));
+    return { tools: tools.filter((_, i) => verdicts[i]!.allow) };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<CallToolResult> => {
@@ -141,6 +153,9 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
     }
     if (!target) return refuse("no upstream offers a tool of that name", undefined, "upstream");
     if (extra.signal.aborted) return cancelled();
+    const pin = await checkPin(target.definition).catch((error: unknown) =>
+      ({ allow: false as const, reason: `the tool's pin could not be checked: ${message(error)}` }));
+    if (!pin.allow) return refuse(pin.reason, undefined, "pin");
 
     let reason = decision.reason;
     let approval: string | undefined;
@@ -168,6 +183,14 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
           decided.status === "cancelled" ? "cancelled" : "approval");
       }
       if (extra.signal.aborted) return refuse("cancelled by the agent after it was approved", approval, "cancelled");
+      // The definition may have changed while the call waited: check it again.
+      if (pins) {
+        const again = await resolve(upstreams, name, extra.signal).catch(() => undefined);
+        const repinned = again ? await checkPin(again.definition).catch((error: unknown) =>
+          ({ allow: false as const, reason: `the tool's pin could not be checked: ${message(error)}` }))
+          : { allow: false as const, reason: "the upstream no longer offers the tool" };
+        if (!repinned.allow) return refuse(repinned.reason, approval, "pin");
+      }
       reason = `approved by ${decided.decided_by}${held ? ` (${held})` : ""}`;
     }
     // Last, so that only calls about to be forwarded use up the allowance.
@@ -236,6 +259,8 @@ function unapproved(decided: Approval, timeoutMs: number): string {
 interface Target {
   upstream: Upstream;
   tool: string;
+  /** The tool as the upstream describes it now, under its exposed name. */
+  definition: Tool;
 }
 
 /** Every tool the upstreams offer, under its exposed name. */
@@ -258,8 +283,8 @@ async function resolve(upstreams: Upstream[], name: string,
   const upstream = at > 0 ? upstreams.find((u) => u.name === name.slice(0, at)) : undefined;
   if (!upstream) return undefined;
   const tool = name.slice(at + SEPARATOR.length);
-  const tools = await listAll(upstream, signal);
-  return tools.some((t) => t.name === tool) ? { upstream, tool } : undefined;
+  const found = (await listAll(upstream, signal)).find((t) => t.name === tool);
+  return found ? { upstream, tool, definition: { ...found, name } } : undefined;
 }
 
 /** An upstream that keeps handing out cursors would otherwise be listed forever. */
