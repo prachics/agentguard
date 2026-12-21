@@ -16,7 +16,10 @@ import { extname, join, normalize, sep } from "node:path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Rule } from "./config.js";
 import type { Keys } from "./keys.js";
+import { dryRun, lint } from "./check.js";
+import type { SecretGuard } from "./gateway.js";
 import { status as pinStatus } from "./pins.js";
+import type { Policy } from "./policy.js";
 import type { AuditFilter, Status, Store } from "./store.js";
 
 const ROLES = new Set(["approver", "auditor"]);
@@ -62,6 +65,10 @@ export interface AdminContext {
   approvalTimeoutSeconds?: number;
   /** Whether tool pinning is on (its pins are kept in the store). */
   pinning?: boolean;
+  newTools?: "trust" | "hold";
+  /** For dry runs: the gateway's own policy and secret guard. */
+  policy?: Policy;
+  secrets?: SecretGuard;
 }
 
 export async function serveAdmin(store: Store, keys: Keys, port: number,
@@ -147,6 +154,30 @@ export async function serveAdmin(store: Store, keys: Keys, port: number,
         await store.recordAudit({ tool: body.tool, caller: who.name, role: who.role, allow: true, layer: "pin",
           reason: `${who.name} accepted the definition ${body.hash.slice(0, 12)}`, at: new Date().toISOString() });
         return send(res, 200, { pin: { ...accepted, status: pinStatus(accepted) } });
+      }
+      if (req.method === "POST" && url.pathname === "/admin/check") {
+        if (!context.policy) return send(res, 404, { error: "dry runs need the gateway's policy" });
+        const body = await readJson(req);
+        if (typeof body?.tool !== "string") return send(res, 400, { error: "send the tool to check" });
+        const role = typeof body.role === "string" && body.role ? body.role : undefined;
+        const pin = context.pinning ? (await store.pins()).find((p) => p.tool === body.tool) : undefined;
+        return send(res, 200, { result: dryRun(context.policy, {
+          tool: body.tool,
+          caller: { name: "dry run", ...(role ? { role } : {}) },
+          arguments: body.arguments ?? {},
+          tainted: body.tainted === true,
+        }, { ...(context.secrets ? { secrets: context.secrets } : {}), ...(pin ? { pin } : {}),
+          ...(context.newTools ? { newTools: context.newTools } : {}) }) });
+      }
+      if (req.method === "GET" && url.pathname === "/admin/lint") {
+        let offered: Tool[] | undefined;
+        try {
+          offered = await context.catalog?.();
+        } catch {
+          offered = undefined;
+        }
+        return send(res, 200, { findings: lint(context.rules ?? {}, offered,
+          context.pinning ? await store.pins() : []) });
       }
       if (req.method === "GET" && url.pathname === "/admin/events") {
         return openStream(req, res);

@@ -266,6 +266,25 @@ Luhn check) anywhere in a value's strings, keys included.
   spelt out), and an injected agent can be told to encode one. Argument schemas and
   flow rules are what stop that; this guard catches plain-text leaks and accidents.
 
+## Checking a policy
+
+```bash
+npx tsx src/cli.ts --config agentguard.yaml --check   # exits 1 if there is a warning
+```
+
+`--check` starts the upstreams, compares the policy with what they offer, prints what
+it finds and stops. Warnings: a write with no argument schema, a schema without
+`additionalProperties: false` (the weather attack in the injection suite rides on
+exactly that), a string argument with no length limit, pattern or enum, a write left
+unheld after untrusted reads, a tool whose definition changed. Notes: no tool marked
+untrusted, rules for tools nobody offers, offered tools with no rule, definitions never
+reviewed. The console's Tools page shows the same list (`GET /admin/lint`).
+
+A **dry run** (`POST /admin/check` with `{"tool", "role", "arguments", "tainted"}`, or
+"Try a call" in the console) says what the gateway would do with a call, check by
+check, without making it: allowed, held (and why) or refused (and by which layer).
+It does not take from the rate limit or ask the upstream.
+
 ## Worked example: IncidentIQ's tools
 
 [`examples/incidentiq/`](examples/incidentiq/) puts the tools of
