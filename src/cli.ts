@@ -12,6 +12,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { loadConfig } from "./config.js";
 import { type AdminServer, serveAdmin } from "./admin.js";
+import { lint } from "./check.js";
 import { type AuditEvent, catalog, createGateway } from "./gateway.js";
 import { Policy } from "./policy.js";
 import { Keys } from "./keys.js";
@@ -53,6 +54,7 @@ const { values } = parseArgs({
     role: { type: "string" },   // the stdio caller's role; HTTP callers get theirs from their key
     admin: { type: "string" },  // the admin API's port: approvals and the audit log
     "verify-audit": { type: "boolean" },  // check the audit log's hash chain, print it, exit
+    check: { type: "boolean" },  // lint the policy against what the upstreams offer, print, exit
   },
 });
 
@@ -82,7 +84,7 @@ if (values["verify-audit"]) {
 // upstreams are still starting; what it sends meanwhile waits here for the transport.
 const input = new PassThrough();
 const overHttp = values.http !== undefined;
-if (!overHttp) {
+if (!overHttp && !values.check) {
   process.stdin.pipe(input);
   process.stdin.on("end", () => void stop(0));
 }
@@ -109,10 +111,10 @@ async function start(): Promise<void> {
   if (values.admin !== undefined && !adminKeys) throw new Error("--admin needs AGENTGUARD_ADMIN_KEYS");
   const databaseUrl = process.env.AGENTGUARD_DATABASE_URL;
   const needsApproval = Object.values(config.tools).some((rule) => rule.approval || rule.after_untrusted === "approve");
-  if ((needsApproval || values.admin !== undefined) && !databaseUrl) {
+  if (!values.check && (needsApproval || values.admin !== undefined) && !databaseUrl) {
     throw new Error("approvals and the admin API need AGENTGUARD_DATABASE_URL");
   }
-  if (needsApproval && values.admin === undefined) {
+  if (!values.check && needsApproval && values.admin === undefined) {
     throw new Error("rules that need an approval need --admin, where approvers decide them");
   }
   if (databaseUrl) {
@@ -127,6 +129,14 @@ async function start(): Promise<void> {
     if (transport instanceof StdioClientTransport) log({ event: "upstream", name, pid: transport.pid });
   }
   if (stopping) return;
+  if (values.check) {
+    const findings = lint(config.tools, await catalog(upstreams), store ? await store.pins() : []);
+    for (const f of findings) process.stdout.write(`${f.severity === "warning" ? "warning" : "note   "}  ${f.message}\n`);
+    const warnings = findings.filter((f) => f.severity === "warning").length;
+    process.stdout.write(warnings ? `${warnings} warning${warnings === 1 ? "" : "s"}\n` : "no warnings\n");
+    await stop(warnings ? 1 : 0);
+    return;
+  }
   // Every decision goes to stderr and, with a database, to the audit table.
   const audit = async (event: AuditEvent) => {
     log(event);
@@ -148,6 +158,9 @@ async function start(): Promise<void> {
       catalog: () => catalog(upstreams),
       approvalTimeoutSeconds: config.approvals.timeout_seconds,
       pinning: config.pinning.enabled,
+      newTools: config.pinning.new_tools,
+      policy,
+      secrets: config.secrets,
       ...(existsSync(consoleDir) ? { consoleDir } : {}),
     });
     log({ event: "admin", url: `http://127.0.0.1:${admin.port}/admin`,

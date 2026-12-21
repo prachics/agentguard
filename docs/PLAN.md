@@ -50,7 +50,7 @@ reason for the choice is given.
   one is hidden and refused until an approver accepts the change; checked again after
   an approval, before forwarding. Documented limit: it stops a later change, not a
   description that is hostile from the start.
-- [ ] **7. Dry run and lint.** `POST /admin/check` decides a call without making it.
+- [x] **7. Dry run and lint.** `POST /admin/check` decides a call without making it.
   `agentguard check` and the console list policy problems: a write with no argument
   schema, a schema without `additionalProperties: false`, unbounded strings, offered
   tools with no rule, pins never reviewed.
