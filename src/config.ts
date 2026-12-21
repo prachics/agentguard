@@ -37,6 +37,11 @@ const ToolRule = z
     rate: Rate.optional(),
     // Held until a named approver approves or denies it (needs the database).
     approval: z.boolean().optional(),
+    // Flow rules. `untrusted`: what this tool returns can carry someone else's text
+    // (a web page, an email, a record anyone can edit). `after_untrusted`: once the
+    // session has called an untrusted tool, this one is held for approval or refused.
+    untrusted: z.boolean().optional(),
+    after_untrusted: z.enum(["approve", "deny"]).optional(),
   })
   .strict()
   .superRefine((rule, ctx) => {

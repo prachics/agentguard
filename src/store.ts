@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 
 -- Added after the first release: a database from then gains them, empty for old rows.
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS reason TEXT;
 ALTER TABLE audit ADD COLUMN IF NOT EXISTS session   TEXT;
 ALTER TABLE audit ADD COLUMN IF NOT EXISTS layer     TEXT;
 ALTER TABLE audit ADD COLUMN IF NOT EXISTS arguments JSONB;
@@ -83,6 +84,8 @@ export interface Approval {
   decided_by: string | null;
   decided_at: Date | null;
   note: string | null;
+  /** Why the call was held beyond its rule, such as a flow rule; shown to the approver. */
+  reason: string | null;
 }
 
 export interface AuditRow extends AuditEvent {
@@ -363,7 +366,8 @@ export class Store {
    * then it throws TooManyPending. The count and the insert happen under a lock per caller, so
    * concurrent calls cannot pass the cap together.
    */
-  async requestApproval(request: { tool: string; caller: string; role?: string; arguments: unknown },
+  async requestApproval(request: { tool: string; caller: string; role?: string; arguments: unknown;
+    reason?: string },
     timeoutMs: number, maxPending = Infinity): Promise<Approval> {
     const client = await this.pool.connect();
     let failure: Error | undefined;
@@ -378,10 +382,10 @@ export class Store {
         throw new TooManyPending(n);
       }
       const { rows } = await client.query(
-        `INSERT INTO approvals (id, tool, caller, role, arguments, status, expires_at)
-         VALUES ($1, $2, $3, $4, $5, 'pending', now() + $6 * interval '1 millisecond') RETURNING *`,
+        `INSERT INTO approvals (id, tool, caller, role, arguments, status, expires_at, reason)
+         VALUES ($1, $2, $3, $4, $5, 'pending', now() + $6 * interval '1 millisecond', $7) RETURNING *`,
         [randomUUID(), request.tool, request.caller, request.role ?? null,
-          JSON.stringify(request.arguments ?? {}), timeoutMs]);
+          JSON.stringify(request.arguments ?? {}), timeoutMs, request.reason ?? null]);
       await client.query("SELECT pg_notify($1, 'approval')", [EVENTS]);
       await client.query("COMMIT");
       return rows[0];
