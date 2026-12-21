@@ -58,7 +58,7 @@ export function Overview() {
           onClick={() => navigate("/tools")} />
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-3">
+      <div className="grid gap-4 lg:grid-cols-3 [&>*]:min-w-0">
         <Card title="Decisions by hour" className="lg:col-span-2">
           {data ? <HourChart hours={data.hours} /> : <Skeleton rows={1} height="h-48" />}
         </Card>

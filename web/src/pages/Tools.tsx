@@ -43,7 +43,7 @@ export function Tools() {
         </section>
       )}
 
-      <div className="mb-8 grid gap-4 lg:grid-cols-5">
+      <div className="mb-8 grid gap-4 lg:grid-cols-5 [&>*]:min-w-0">
         <TryACall policy={policy.data} className="lg:col-span-3" />
         <Card title="To tighten" className="lg:col-span-2">
           {!findings ? <Skeleton rows={3} /> : findings.length === 0 ? (
@@ -114,7 +114,7 @@ function RuleRow({ tool, pin, pinning }: { tool: PolicyView["tools"][number]; pi
             {pinning && pin && <PinBadge pin={pin} />}
           </div>
         </summary>
-        <div className="grid gap-4 px-5 pb-5 md:grid-cols-2">
+        <div className="grid gap-4 px-5 pb-5 md:grid-cols-2 [&>*]:min-w-0">
           <div>
             <p className="mb-1.5 text-xs font-medium text-faint">Argument schema</p>
             {rule.args ? <JsonView value={rule.args} /> : <p className="text-sm text-muted">None: any arguments pass.</p>}
@@ -196,7 +196,7 @@ function PinReview({ pin }: { pin: Pin }) {
           the agent as an instruction.
         </p>
       )}
-      <div className="grid gap-px bg-line md:grid-cols-2">
+      <div className="grid gap-px bg-line md:grid-cols-2 [&>*]:min-w-0">
         <DiffSide title="Pinned (what was accepted)" lines={lines.filter((l) => l.kind !== "add")} />
         <DiffSide title="Offered now" lines={lines.filter((l) => l.kind !== "remove")} />
       </div>
