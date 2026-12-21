@@ -62,6 +62,16 @@ export const ConfigSchema = z
       })
       .strict()
       .default({}),
+    // The secret guard (src/secrets.ts): built-in detectors for keys, tokens and card numbers.
+    secrets: z
+      .object({
+        // Refuse a call whose arguments carry one.
+        arguments: z.enum(["refuse", "off"]).default("refuse"),
+        // Mask them in tool output before the agent reads it.
+        results: z.enum(["mask", "off"]).default("mask"),
+      })
+      .strict()
+      .default({}),
   })
   .strict();
 

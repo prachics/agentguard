@@ -108,6 +108,7 @@ async function start(): Promise<void> {
     log(event);
     await store?.recordAudit(event);
   };
+  const gatewayOptions = { secrets: config.secrets, log };
   const approvals = store ? { store, timeoutMs: config.approvals.timeout_seconds * 1000 } : undefined;
   if (store && adminKeys && values.admin !== undefined) {
     // The console's build sits beside src/ and dist/ alike.
@@ -123,13 +124,13 @@ async function start(): Promise<void> {
   }
   if (overHttp) {
     if (!keys) log({ event: "warning", message: "AGENTGUARD_KEYS is not set: HTTP callers are anonymous" });
-    http = await serveHttp((caller) => createGateway(upstreams, policy, audit, caller, approvals), port,
+    http = await serveHttp((caller) => createGateway(upstreams, policy, audit, caller, approvals, gatewayOptions), port,
       { keys });
     log({ event: "listening", url: `http://127.0.0.1:${http.port}/mcp` });
   } else {
     stdio = new StdioServerTransport(input, process.stdout);
     const caller = { name: "stdio", ...(values.role ? { role: values.role } : {}) };
-    await createGateway(upstreams, policy, audit, caller, approvals).connect(stdio);
+    await createGateway(upstreams, policy, audit, caller, approvals, gatewayOptions).connect(stdio);
   }
 }
 

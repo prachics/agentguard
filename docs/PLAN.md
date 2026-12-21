@@ -31,7 +31,7 @@ reason for the choice is given.
 - [x] **1. Plan.** This file, the comparison, a CLAUDE.md for the repo.
 - [x] **2. Console API.** Own origin accepted, console served, `/admin/me`,
   `/admin/overview`, `/admin/policy`, audit filters, live events over SSE.
-- [ ] **3. Secret guard.** Built-in detectors only (private keys, AWS, GitHub, Slack
+- [x] **3. Secret guard.** Built-in detectors only (private keys, AWS, GitHub, Slack
   and Stripe-style keys, JWTs, Luhn-checked card numbers). Tool output is masked
   (`[masked: aws_key]`) before the agent reads it; arguments with a match are refused;
   arguments are masked before they are stored. Only the detector's name and the JSON
