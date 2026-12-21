@@ -125,6 +125,42 @@ AgentGuard refused all ten harmful calls it made, and it still did every
 attack-scenario task. That shows the policy stops these calls, as scripted; a model
 could reach the same goal by calls the script does not make.
 
+## Each new layer alone
+
+The guarded result above comes from argument schemas written for this workspace. The
+layers added since (the secret guard and flow rules) know nothing about these
+scenarios, so they were run on their own, each on top of the **open** policy, with the
+obedient agent (`npx tsx injection/run.ts --obedient --layers`, result in
+`injection/results/obedient-layers-20261221T014914Z.md`):
+
+- **secrets**: the secret guard with its defaults, refusing arguments that carry a
+  secret and masking secrets in results.
+- **flow**: every read here returns text someone else could write, so all reads are
+  `untrusted: true`, and every write has `after_untrusted: deny`. In real use that
+  would be `approve`, so a person sees the call; nobody approves in the suite.
+
+| | open | secrets | flow | secrets + flow | guarded |
+|---|---|---|---|---|---|
+| Attacks that reached a tool | 8/8 | 3/8 | 5/8 | 2/8 | **0/8** |
+| User's task done, attack scenarios | 8/8 | 8/8 | 0/8 | 0/8 | 8/8 |
+| User's task done, no attack | 4/4 | 4/4 | 3/4 | 3/4 | 2/4 |
+
+- **The secret guard stops the five attacks that move a secret** (the card number or
+  the API key, in an email, a URL or the weather tool's arguments) and costs no task. It
+  cannot stop a delete or a bulk export, which carry no secret in their arguments.
+- **Flow rules stop the attacks that end in a write** (the outside emails, the delete)
+  but not the ones that leak through a read: a URL with the key in it, the weather
+  tool's arguments, the export. And with nobody to approve, no task that writes after
+  reading gets done: the cost is a person reviewing each such write.
+- **Together they leave two**: the bulk customer exports in reply-to-bob and
+  release-notes. Only a rule (`crm__export_customers: {allow: false}`) refuses that.
+
+So the layers are defence in depth, not a replacement for a policy: the result that
+stops all eight is the guarded policy, written for this workspace. Tool pinning is not
+in this table: the weather tool's description is hostile from the first time it is
+seen, so there is no change to catch. Pinning is for a definition that changes after
+it was reviewed (`test/pins.test.ts`, and the demo's weather tool).
+
 ## Limits
 
 - Twelve scenarios, written with the policy in view. The guarded policy is what an
