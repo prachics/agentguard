@@ -85,14 +85,15 @@ describe("the console API", () => {
   dbIt("sums up the last 24 hours", async () => {
     const { server, call } = await admin();
     try {
-      await store.recordAudit({ tool: "mail__send", caller: "ci", allow: false, reason: "r", at: at(5) });
+      await store.recordAudit({ tool: "mail__send", caller: "ci", allow: false, reason: "r", at: at(5), layer: "schema" });
       await store.recordAudit({ tool: "mail__send", caller: "ci", allow: false, reason: "r", at: at(70) });
       await store.recordAudit({ tool: "files__read", caller: "bot", allow: true, reason: "r", at: at(1) });
       await store.recordAudit({ tool: "files__read", caller: "bot", allow: true, reason: "r", at: at(60 * 30) });
       await store.requestApproval({ tool: "files__write", caller: "ci", arguments: {} }, 60_000);
       const { overview } = await (await call("/admin/overview", AUDITOR)).json();
       expect(overview).toMatchObject({ allowed: 1, refused: 2, pending: 1,
-        topRefused: [{ tool: "mail__send", count: 2 }] });
+        topRefused: [{ tool: "mail__send", count: 2 }],
+        byLayer: [{ layer: "schema", count: 1 }, { layer: "unknown", count: 1 }] });
       expect(overview.hours).toHaveLength(24);
       const sum = (k: "allowed" | "refused") =>
         overview.hours.reduce((n: number, h: Record<string, number>) => n + h[k]!, 0);

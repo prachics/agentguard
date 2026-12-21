@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  /* Surfaces, darkest first */
+  --color-ink: #07090f;
+  --color-panel: #0d1119;
+  --color-raised: #131926;
+  --color-line: #1e2636;
+  --color-line-strong: #2b3549;
+
+  /* Text (muted and faint stay above 4.5:1 on ink and panel) */
+  --color-fg: #e6e9ef;
+  --color-muted: #9aa3b5;
+  --color-faint: #7a849a;
+  /* Decoration only: rules, idle chart bars, never text */
+  --color-dim: #3a4458;
+
+  /* Meaning */
+  --color-guard: #f5b83d;      /* the brand, and anything waiting on a person */
+  --color-allow: #3ecf8e;
+  --color-refuse: #f2555a;
+  --color-info: #6aa8ff;
+  --color-pin: #b78cff;        /* tool definitions and their review */
+  --color-taint: #ff9f5a;      /* content someone else wrote, and what it led to */
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  @apply bg-ink text-fg font-sans antialiased;
+  color-scheme: dark;
+  font-feature-settings: "cv11", "ss01";
+}
+
+::selection {
+  background: color-mix(in oklab, var(--color-guard) 35%, transparent);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-guard);
+  outline-offset: 2px;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@keyframes slide-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+
+.animate-pulse-dot {
+  animation: pulse-dot 2s ease-in-out infinite;
+}
+
+.animate-slide-in {
+  animation: slide-in 0.25s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-dot,
+  .animate-slide-in {
+    animation: none;
+  }
+}

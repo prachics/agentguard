@@ -46,7 +46,7 @@ describe("flow rules", () => {
     const { agent, files, audit } = await agentThroughGateway(rules("deny"));
     await agent.callTool(READ);
     const result = await agent.callTool(WRITE);
-    expect(text(result)).toMatch(/^AgentGuard refused files__write_file: files__write_file may not run after this session read untrusted content from files__read_file at \d{4}-/);
+    expect(text(result)).toMatch(/^AgentGuard refused files__write_file: files__write_file may not run after this session read untrusted content from files__read_file$/);
     expect(files.calls).toEqual(["read_file inbox/1"]);
     expect(audit.at(-1)).toMatchObject({ allow: false, layer: "flow" });
   });
@@ -94,6 +94,7 @@ describe("flow rules", () => {
     const call = agent.callTool(WRITE);
     const pending = await waitForPending();
     expect(pending.reason).toMatch(/^held because this session read untrusted content from files__read_file/);
+    expect(pending.session).toBe(audit[0]!.session);
     await store.decide(pending.id, "approved", "alice");
     expect((await call).isError ?? false).toBe(false);
     expect(files.calls).toEqual(["read_file inbox/1", 'write_file notes/a "hi"']);

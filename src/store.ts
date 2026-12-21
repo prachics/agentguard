@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS audit (
 
 -- Added after the first release: a database from then gains them, empty for old rows.
 ALTER TABLE approvals ADD COLUMN IF NOT EXISTS reason TEXT;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS session TEXT;
 ALTER TABLE audit ADD COLUMN IF NOT EXISTS session   TEXT;
 ALTER TABLE audit ADD COLUMN IF NOT EXISTS layer     TEXT;
 ALTER TABLE audit ADD COLUMN IF NOT EXISTS arguments JSONB;
@@ -99,6 +100,8 @@ export interface Approval {
   note: string | null;
   /** Why the call was held beyond its rule, such as a flow rule; shown to the approver. */
   reason: string | null;
+  /** The agent session it came from, to show the approver what that session did before. */
+  session: string | null;
 }
 
 export interface AuditRow extends AuditEvent {
@@ -168,6 +171,8 @@ export interface Overview {
   /** Decisions per hour, oldest first, 24 entries ending with the current hour. */
   hours: Array<{ hour: string; allowed: number; refused: number }>;
   topRefused: Array<{ tool: string; count: number }>;
+  /** Refusals by the check that made them. */
+  byLayer: Array<{ layer: string; count: number }>;
   callers: Array<{ caller: string; allowed: number; refused: number }>;
 }
 
@@ -380,7 +385,7 @@ export class Store implements PinStore {
    * concurrent calls cannot pass the cap together.
    */
   async requestApproval(request: { tool: string; caller: string; role?: string; arguments: unknown;
-    reason?: string },
+    reason?: string; session?: string },
     timeoutMs: number, maxPending = Infinity): Promise<Approval> {
     const client = await this.pool.connect();
     let failure: Error | undefined;
@@ -395,10 +400,10 @@ export class Store implements PinStore {
         throw new TooManyPending(n);
       }
       const { rows } = await client.query(
-        `INSERT INTO approvals (id, tool, caller, role, arguments, status, expires_at, reason)
-         VALUES ($1, $2, $3, $4, $5, 'pending', now() + $6 * interval '1 millisecond', $7) RETURNING *`,
+        `INSERT INTO approvals (id, tool, caller, role, arguments, status, expires_at, reason, session)
+         VALUES ($1, $2, $3, $4, $5, 'pending', now() + $6 * interval '1 millisecond', $7, $8) RETURNING *`,
         [randomUUID(), request.tool, request.caller, request.role ?? null,
-          JSON.stringify(request.arguments ?? {}), timeoutMs, request.reason ?? null]);
+          JSON.stringify(request.arguments ?? {}), timeoutMs, request.reason ?? null, request.session ?? null]);
       await client.query("SELECT pg_notify($1, 'approval')", [EVENTS]);
       await client.query("COMMIT");
       return rows[0];
@@ -452,7 +457,7 @@ export class Store implements PinStore {
 
   async overview(): Promise<Overview> {
     const since = "now() - interval '24 hours'";
-    const [totals, hours, top, callers, pending] = await Promise.all([
+    const [totals, hours, top, callers, pending, layers] = await Promise.all([
       this.pool.query(`SELECT count(*) FILTER (WHERE allow)::int AS allowed,
                               count(*) FILTER (WHERE NOT allow)::int AS refused
                        FROM audit WHERE at > ${since}`),
@@ -469,9 +474,11 @@ export class Store implements PinStore {
                               count(*) FILTER (WHERE NOT allow)::int AS refused
                        FROM audit WHERE at > ${since} GROUP BY caller ORDER BY count(*) DESC, caller LIMIT 10`),
       this.pool.query("SELECT count(*)::int AS n FROM approvals WHERE status = 'pending' AND expires_at > now()"),
+      this.pool.query(`SELECT COALESCE(layer, 'unknown') AS layer, count(*)::int AS count FROM audit
+                       WHERE NOT allow AND at > ${since} GROUP BY 1 ORDER BY count DESC, layer`),
     ]);
     return { ...totals.rows[0], pending: pending.rows[0].n, hours: hours.rows, topRefused: top.rows,
-      callers: callers.rows };
+      callers: callers.rows, byLayer: layers.rows };
   }
 
   async approval(id: string): Promise<Approval | undefined> {
