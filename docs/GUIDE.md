@@ -120,8 +120,16 @@ curl -X POST -H 'Authorization: Bearer SECRET' 'http://127.0.0.1:3334/admin/appr
 curl -H 'Authorization: Bearer SECRET' 'http://127.0.0.1:3334/admin/audit?limit=100'
 ```
 
+The same port serves the console at `http://127.0.0.1:3334/` once it is built
+(`npm run build:web`); sign in there with an admin key. See [The console](#the-console).
+
 Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` and `/deny`
-(an optional JSON body `{"note": "…"}`, shown to the agent when it denies), `GET /admin/audit?limit=…`.
+(an optional JSON body `{"note": "…"}`, shown to the agent when it denies),
+`GET /admin/audit?limit=…&allow=true|false&tool=…&caller=…&before=ID` (newest first;
+`before` pages back), `GET /admin/overview` (the last 24 hours), `GET /admin/policy`
+(each rule, whether an upstream offers its tool, and offered tools no rule names),
+`GET /admin/me`, and `GET /admin/events`, a server-sent event stream that says
+`approval` or `audit` when one changes.
 
 - A call to a tool whose rule says `approval: true` is checked against its rule, role
   and arguments, and the tool is found upstream; then it waits as a pending approval
@@ -136,7 +144,7 @@ Routes: `GET /admin/approvals?status=…`, `POST /admin/approvals/ID/approve` an
   still pending (and, for an approver, not past its deadline), so a second one gets
   409, and it reaches the waiting call through Postgres `LISTEN`/`NOTIFY`.
 - The admin API listens on 127.0.0.1 with the MCP endpoint's Host check, refuses any
-  request with an Origin, and takes keys from `AGENTGUARD_ADMIN_KEYS`
+  request with an Origin but its own (the console it serves), and takes keys from `AGENTGUARD_ADMIN_KEYS`
   (`secret:name:role`): approvers decide, auditors only read. The approver's name is
   what the audit log and the agent see.
 - With a database, decisions are also written to the `audit` table, which triggers

@@ -1,17 +1,48 @@
 /**
- * The admin API (routes in the README), on its own port and bound to localhost:
- * approvers decide approvals, approvers and auditors read them and the audit log.
- * Any request with an Origin is refused: nothing here is meant for a browser page.
+ * The admin API (routes in the README) and the console that uses it, on their own
+ * port and bound to localhost: approvers decide approvals, approvers and auditors
+ * read them, the audit log and the policy.
+ *
+ * Every API request carries an admin key in `Authorization: Bearer`, never a
+ * cookie, so another site's page cannot make one on an approver's behalf. Requests
+ * are accepted only with this server's own Host (a page rebinding its hostname to
+ * 127.0.0.1 is refused) and, when they carry an Origin, its own: the console is
+ * served from here, and no other page may call the API.
  */
+import { readFile, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { extname, join, normalize, sep } from "node:path";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Rule } from "./config.js";
 import type { Keys } from "./keys.js";
-import type { Status, Store } from "./store.js";
+import type { AuditFilter, Status, Store } from "./store.js";
 
 const ROLES = new Set(["approver", "auditor"]);
 const STATUSES = new Set(["pending", "approved", "denied", "expired", "cancelled"]);
 const MAX_BODY_BYTES = 10_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A comment line on an open event stream this often, so proxies and browsers keep it. */
+const HEARTBEAT_MS = 15_000;
+
+const TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".json": "application/json",
+};
+
+/** The console's pages may load only what this server serves, and no page may frame them. */
+const PAGE_HEADERS = {
+  "content-security-policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
 
 export interface AdminServer {
   server: HttpServer;
@@ -19,35 +50,80 @@ export interface AdminServer {
   close(): Promise<void>;
 }
 
-export async function serveAdmin(store: Store, keys: Keys, port: number): Promise<AdminServer> {
+/** What the console shows besides the database: the policy and the upstreams' tools. */
+export interface AdminContext {
+  rules?: Record<string, Rule>;
+  /** Every tool the upstreams offer now, under its exposed name. */
+  catalog?: () => Promise<Tool[]>;
+  /** The built console (web/dist); without it only the API is served. */
+  consoleDir?: string;
+  /** How long a held call waits, for the console's countdown. */
+  approvalTimeoutSeconds?: number;
+}
+
+export async function serveAdmin(store: Store, keys: Keys, port: number,
+  context: AdminContext = {}): Promise<AdminServer> {
   let hosts = new Set<string>();
+  let origins = new Set<string>();
+  const streams = new Set<ServerResponse>();
   const http = createServer(async (req, res) => {
     try {
       if (!hosts.has(req.headers.host ?? "")) return send(res, 403, { error: "unexpected Host header" });
-      if (req.headers.origin !== undefined) return send(res, 403, { error: "origin not allowed" });
+      if (req.headers.origin !== undefined && !origins.has(req.headers.origin)) {
+        return send(res, 403, { error: "origin not allowed" });
+      }
+      const url = new URL(req.url ?? "/", "http://x");
+      if (!url.pathname.startsWith("/admin/")) {
+        if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, { error: "method not allowed" });
+        return serveConsole(res, context.consoleDir, url.pathname);
+      }
       const found = keys.find(req.headers.authorization);
       if (!found || !ROLES.has(found.caller.role ?? "")) {
         return send(res, 401, { error: "missing or unknown admin key" }, { "www-authenticate": "Bearer" });
       }
       const who = found.caller;
-      const url = new URL(req.url ?? "/", "http://x");
+      if (req.method === "GET" && url.pathname === "/admin/me") {
+        return send(res, 200, { name: who.name, role: who.role,
+          approvalTimeoutSeconds: context.approvalTimeoutSeconds ?? null });
+      }
       if (req.method === "GET" && url.pathname === "/admin/approvals") {
         await store.expireOverdue();
         const status = url.searchParams.get("status");
         if (status !== null && !STATUSES.has(status)) return send(res, 400, { error: "unknown status" });
-        const limit = Number(url.searchParams.get("limit") ?? 100);
-        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
-          return send(res, 400, { error: "limit must be 1 to 1000" });
-        }
+        const limit = readLimit(url);
+        if (limit === undefined) return send(res, 400, { error: "limit must be 1 to 1000" });
         return send(res, 200,
           { approvals: await store.approvals((status ?? undefined) as Status | undefined, limit) });
       }
       if (req.method === "GET" && url.pathname === "/admin/audit") {
-        const limit = Number(url.searchParams.get("limit") ?? 100);
-        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
-          return send(res, 400, { error: "limit must be 1 to 1000" });
+        const limit = readLimit(url);
+        if (limit === undefined) return send(res, 400, { error: "limit must be 1 to 1000" });
+        const filter: AuditFilter = {};
+        const allow = url.searchParams.get("allow");
+        if (allow !== null) {
+          if (allow !== "true" && allow !== "false") return send(res, 400, { error: "allow must be true or false" });
+          filter.allow = allow === "true";
         }
-        return send(res, 200, { audit: await store.audit(limit) });
+        const before = url.searchParams.get("before");
+        if (before !== null) {
+          if (!/^\d{1,18}$/.test(before)) return send(res, 400, { error: "before must be an audit row id" });
+          filter.before = before;
+        }
+        for (const key of ["tool", "caller"] as const) {
+          const value = url.searchParams.get(key);
+          if (value !== null) filter[key] = value.slice(0, 200);
+        }
+        return send(res, 200, { audit: await store.audit(limit, filter) });
+      }
+      if (req.method === "GET" && url.pathname === "/admin/overview") {
+        await store.expireOverdue();
+        return send(res, 200, { overview: await store.overview() });
+      }
+      if (req.method === "GET" && url.pathname === "/admin/policy") {
+        return send(res, 200, await policyView(context));
+      }
+      if (req.method === "GET" && url.pathname === "/admin/events") {
+        return openStream(req, res);
       }
       const decision = /^\/admin\/approvals\/([^/]+)\/(approve|deny)$/.exec(url.pathname);
       if (req.method === "POST" && decision) {
@@ -69,6 +145,23 @@ export async function serveAdmin(store: Store, keys: Keys, port: number): Promis
     }
   });
 
+  /** Server-sent events: `approval` or `audit` when one changes; the console reads it again. */
+  function openStream(req: IncomingMessage, res: ServerResponse): void {
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store",
+      connection: "keep-alive" });
+    res.write("retry: 2000\n\n");
+    streams.add(res);
+    const unwatch = store.watch((change) => res.write(`event: ${change}\ndata: {}\n\n`));
+    const beat = setInterval(() => res.write(": still here\n\n"), HEARTBEAT_MS);
+    const end = () => {
+      clearInterval(beat);
+      unwatch();
+      streams.delete(res);
+    };
+    req.on("close", end);
+    res.on("close", end);
+  }
+
   await new Promise<void>((resolve, reject) => {
     http.once("error", reject);
     http.listen(port, "127.0.0.1", () => {
@@ -78,14 +171,74 @@ export async function serveAdmin(store: Store, keys: Keys, port: number): Promis
   });
   const bound = (http.address() as AddressInfo).port;
   hosts = new Set([`127.0.0.1:${bound}`, `localhost:${bound}`]);
+  origins = new Set([`http://127.0.0.1:${bound}`, `http://localhost:${bound}`]);
   return {
     server: http,
     port: bound,
     close: () => new Promise<void>((resolve) => {
+      for (const stream of streams) stream.end();
       http.close(() => resolve());
       http.closeAllConnections();
     }),
   };
+}
+
+/** Each rule, with whether an upstream offers its tool now and that tool's description,
+ * and the tools upstreams offer that no rule names (denied by default). */
+async function policyView(context: AdminContext) {
+  const rules = context.rules ?? {};
+  let offered: Tool[] | undefined;
+  let error: string | undefined;
+  try {
+    offered = await context.catalog?.();
+  } catch (e) {
+    error = `could not list the upstreams' tools: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  const byName = new Map((offered ?? []).map((t) => [t.name, t]));
+  const tools = Object.entries(rules).map(([name, rule]) => ({
+    name,
+    rule,
+    offered: offered ? byName.has(name) : null,
+    description: byName.get(name)?.description ?? null,
+  }));
+  const unruled = (offered ?? []).filter((t) => !(t.name in rules))
+    .map((t) => ({ name: t.name, description: t.description ?? null }));
+  return { tools, unruled, ...(error ? { error } : {}) };
+}
+
+function readLimit(url: URL): number | undefined {
+  const limit = Number(url.searchParams.get("limit") ?? 100);
+  return Number.isInteger(limit) && limit >= 1 && limit <= 1000 ? limit : undefined;
+}
+
+/** A file of the built console, or its index.html for any path that is not one (the
+ * console routes in the browser). Paths are kept inside the console's folder. */
+async function serveConsole(res: ServerResponse, dir: string | undefined, path: string): Promise<void> {
+  if (!dir) {
+    res.writeHead(404, { "content-type": "text/plain; charset=utf-8", ...PAGE_HEADERS })
+      .end("The console is not built: run npm run build:web.\n");
+    return;
+  }
+  const root = normalize(dir + sep);
+  let file = normalize(join(root, decodeURIComponent(path)));
+  if (!file.startsWith(root)) {
+    res.writeHead(404).end();
+    return;
+  }
+  const isFile = await stat(file).then((s) => s.isFile(), () => false);
+  if (!isFile) {
+    // A missing asset is a 404; anything else is a page of the console.
+    if (path.startsWith("/assets/")) {
+      res.writeHead(404).end();
+      return;
+    }
+    file = join(root, "index.html");
+  }
+  const body = await readFile(file);
+  // Built assets carry a content hash in their names; the page itself must be fresh.
+  const cache = file.startsWith(join(root, "assets") + sep) ? "public, max-age=31536000, immutable" : "no-cache";
+  res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream",
+    "cache-control": cache, ...PAGE_HEADERS }).end(body);
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | undefined> {
@@ -103,5 +256,6 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown> |
 }
 
 function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
-  res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers })
+    .end(JSON.stringify(body));
 }

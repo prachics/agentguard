@@ -3,14 +3,16 @@
  * The agentguard command; usage is in the README. stdout carries the stdio
  * protocol, so the gateway's own log goes to stderr as JSON lines.
  */
+import { existsSync } from "node:fs";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { loadConfig } from "./config.js";
 import { type AdminServer, serveAdmin } from "./admin.js";
-import { type AuditEvent, createGateway } from "./gateway.js";
+import { type AuditEvent, catalog, createGateway } from "./gateway.js";
 import { Policy } from "./policy.js";
 import { Keys } from "./keys.js";
 import { type HttpGateway, serveHttp } from "./serve.js";
@@ -108,8 +110,16 @@ async function start(): Promise<void> {
   };
   const approvals = store ? { store, timeoutMs: config.approvals.timeout_seconds * 1000 } : undefined;
   if (store && adminKeys && values.admin !== undefined) {
-    admin = await serveAdmin(store, adminKeys, adminPort);
-    log({ event: "admin", url: `http://127.0.0.1:${admin.port}/admin` });
+    // The console's build sits beside src/ and dist/ alike.
+    const consoleDir = fileURLToPath(new URL("../web/dist/", import.meta.url));
+    admin = await serveAdmin(store, adminKeys, adminPort, {
+      rules: config.tools,
+      catalog: () => catalog(upstreams),
+      approvalTimeoutSeconds: config.approvals.timeout_seconds,
+      ...(existsSync(consoleDir) ? { consoleDir } : {}),
+    });
+    log({ event: "admin", url: `http://127.0.0.1:${admin.port}/admin`,
+      console: `http://127.0.0.1:${admin.port}/` });
   }
   if (overHttp) {
     if (!keys) log({ event: "warning", message: "AGENTGUARD_KEYS is not set: HTTP callers are anonymous" });
