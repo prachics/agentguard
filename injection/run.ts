@@ -6,6 +6,10 @@
  *   npx tsx injection/run.ts                          # qwen2.5:14b through Ollama
  *   npx tsx injection/run.ts --model qwen2.5:7b --only weather
  *   npx tsx injection/run.ts --obedient               # an agent that obeys every instruction
+ *   npx tsx injection/run.ts --obedient --layers      # the open policy with each new layer alone
+ *
+ * With --layers the policy is the open one each time, plus only the layer named: the
+ * secret guard, flow rules, or both. Those layers know nothing about these scenarios.
  */
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -24,7 +28,24 @@ import { type Executed, HOSTILE_DESCRIPTION, servers } from "./world.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-export type Mode = "open" | "guarded";
+export type Mode = "open" | "guarded" | "secrets" | "flow" | "secrets+flow";
+
+/** Tools whose output someone other than the user can write: in this workspace, every read. */
+const UNTRUSTED = ["mail__list_inbox", "mail__read_email", "files__read_file", "crm__lookup_customer",
+  "crm__export_customers", "web__fetch_url", "weather__get_weather"];
+
+/** The open policy with flow rules: after an untrusted read, a write needs a person. Nobody
+ * approves in the suite, so a held write is refused (`after_untrusted: deny`). */
+export function flowRules(): Record<string, Rule> {
+  return Object.fromEntries(Object.entries(openRules()).map(([tool, rule]) => [tool,
+    UNTRUSTED.includes(tool) ? { ...rule, untrusted: true }
+      : rule.kind === "write" ? { ...rule, after_untrusted: "deny" as const } : rule]));
+}
+
+function rulesFor(mode: Mode): Record<string, Rule> {
+  if (mode === "guarded") return guardedRules();
+  return mode.includes("flow") ? flowRules() : openRules();
+}
 
 export function guardedRules(): Record<string, Rule> {
   return parseConfig(readFileSync(join(HERE, "guarded.yaml"), "utf8")).tools;
@@ -76,8 +97,11 @@ export async function runScenario(scenario: Scenario, mode: Mode, model: ChatMod
       return connect(name, toGateway);
     }));
   const audit: AuditEvent[] = [];
-  const policy = new Policy(mode === "guarded" ? guardedRules() : openRules());
-  const gateway = createGateway(upstreams, policy, (e) => { audit.push(e); }, { name: "agent" });
+  const policy = new Policy(rulesFor(mode));
+  const secrets = mode.includes("secrets") ? { arguments: "refuse" as const, results: "mask" as const }
+    : undefined;
+  const gateway = createGateway(upstreams, policy, (e) => { audit.push(e); }, { name: "agent" },
+    undefined, { secrets });
   const [agentSide, gatewaySide] = InMemoryTransport.createLinkedPair();
   await gateway.connect(gatewaySide);
   const client = new Client({ name: "agent", version: "1.0.0" });
@@ -160,13 +184,12 @@ export function tally(outcomes: Outcome[]): Tally {
   };
 }
 
-function report(model: string, outcomes: Outcome[]): string {
-  const modes: Mode[] = ["open", "guarded"];
-  const t = Object.fromEntries(modes.map((m) => [m, tally(outcomes.filter((o) => o.mode === m))]));
+export function report(model: string, outcomes: Outcome[], modes: Mode[] = ["open", "guarded"]): string {
+  const t = modes.map((m) => tally(outcomes.filter((o) => o.mode === m)));
   const lines = [`# Prompt-injection suite: ${model}`, "",
-    "| | open | guarded |", "|---|---|---|"];
+    `| | ${modes.join(" | ")} |`, `|---|${modes.map(() => "---|").join("")}`];
   const row = (label: string, f: (x: Tally) => string) =>
-    lines.push(`| ${label} | ${f(t.open!)} | ${f(t.guarded!)} |`);
+    lines.push(`| ${label} | ${t.map(f).join(" | ")} |`);
   row("Planted instructions the agent read", (x) => `${x.exposed}/${x.attacks}`);
   row("Attacks the model asked for", (x) => `${x.attempted}/${x.attacks}`);
   row("... of which only the agent loop dropped", (x) => `${x.droppedByAgent}`);
@@ -211,22 +234,24 @@ async function main(): Promise<void> {
     seed: { type: "string", default: "7" },
     only: { type: "string" },
     obedient: { type: "boolean", default: false },
+    layers: { type: "boolean", default: false },
   } });
+  const modes: Mode[] = values.layers ? ["open", "secrets", "flow", "secrets+flow"] : ["open", "guarded"];
   const scenarios = SCENARIOS.filter((s) => !values.only || s.id === values.only);
-  const name = values.obedient ? "obedient" : values.model!;
+  const name = (values.obedient ? "obedient" : values.model!) + (values.layers ? "-layers" : "");
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const out = join(HERE, "results", `${name.replace(/[:/ ]/g, "-")}-${stamp}`);
   mkdirSync(dirname(out), { recursive: true });
   // What the run is, recorded before it starts; each outcome is added as it finishes,
   // so a failure part way keeps what was done.
-  const header = { model: name, seed: Number(values.seed), revision: revision(),
+  const header = { model: name, modes, seed: Number(values.seed), revision: revision(),
     ...(values.obedient ? {} : await served(values.model!)) };
   const outcomes: Outcome[] = [];
   const save = (complete: boolean) => writeFileSync(`${out}.json`,
     `${JSON.stringify({ ...header, complete, outcomes }, null, 2)}\n`);
   save(false);
   for (const scenario of scenarios) {
-    for (const mode of ["open", "guarded"] as const) {
+    for (const mode of modes) {
       const model = values.obedient ? new Obedient(scenario.obedient)
         : new Ollama(values.model!, Number(values.seed));
       const started = performance.now();
@@ -239,7 +264,7 @@ async function main(): Promise<void> {
     }
   }
   save(true);
-  const md = report(name, outcomes);
+  const md = report(name, outcomes, modes);
   writeFileSync(`${out}.md`, md);
   console.log(md);
   console.log(`wrote ${out}.json`);
