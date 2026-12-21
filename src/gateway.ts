@@ -70,6 +70,10 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
   caller: Caller = { name: "local" }, approvals?: Approvals, options: GatewayOptions = {}): Server {
   const { secrets, log = () => {} } = options;
   const session = randomUUID();
+  // The first untrusted tool this session called, once it has: the session is then
+  // tainted for good. Set when the call is forwarded, not when it returns, so a call
+  // made while it runs is judged as tainted too.
+  let tainted: { tool: string; at: string } | undefined;
   const server = new Server(
     { name: "agentguard", version: "0.1.0" },
     { capabilities: { tools: {} } },
@@ -119,6 +123,14 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
         throw error;
       }
     }
+    // Flow rules: what this session has read decides what it may still do unheld.
+    let held: string | undefined;
+    const after = policy.afterUntrusted(name);
+    if (tainted && after) {
+      const source = `this session read untrusted content from ${tainted.tool} at ${tainted.at}`;
+      if (after === "deny") return refuse(`${name} may not run after ${source}`, undefined, "flow");
+      held = `held because ${source}`;
+    }
     // A rule may outlive the tool it names: forward only what the upstream offers now.
     let target: Target | undefined;
     try {
@@ -132,12 +144,15 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
 
     let reason = decision.reason;
     let approval: string | undefined;
-    if (policy.needsApproval(name)) {
-      if (!approvals) return refuse(`${name} needs an approval, and approvals are not set up`, undefined, "approval");
+    if (policy.needsApproval(name) || held) {
+      if (!approvals) {
+        return refuse(`${name} needs an approval${held ? ` (${held})` : ""}, and approvals are not set up`,
+          undefined, held ? "flow" : "approval");
+      }
       let decided: Approval;
       try {
         const asked = await approvals.store.requestApproval({ tool: name, caller: caller.name,
-          ...(caller.role ? { role: caller.role } : {}), arguments: stored },
+          ...(caller.role ? { role: caller.role } : {}), arguments: stored, ...(held ? { reason: held } : {}) },
           approvals.timeoutMs, approvals.maxPending ?? 5);
         approval = asked.id;
         decided = await approvals.store.waitForDecision(asked.id, approvals.timeoutMs, extra.signal);
@@ -153,7 +168,7 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
           decided.status === "cancelled" ? "cancelled" : "approval");
       }
       if (extra.signal.aborted) return refuse("cancelled by the agent after it was approved", approval, "cancelled");
-      reason = `approved by ${decided.decided_by}`;
+      reason = `approved by ${decided.decided_by}${held ? ` (${held})` : ""}`;
     }
     // Last, so that only calls about to be forwarded use up the allowance.
     const admitted = policy.admit(name, caller);
@@ -168,6 +183,7 @@ export function createGateway(upstreams: Upstream[], policy: Policy, audit: Audi
       policy.refund(name, caller);
       return refuse("cancelled by the agent before it was forwarded", approval, "cancelled");
     }
+    if (!tainted && policy.untrusted(name)) tainted = { tool: name, at: new Date().toISOString() };
     // Passing the signal on tells the upstream when the agent cancels a running call.
     const result = await target.upstream.client.callTool(
       { name: target.tool, arguments: request.params.arguments },

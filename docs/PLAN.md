@@ -41,7 +41,7 @@ reason for the choice is given.
   masked, size-capped arguments; each row is hash-chained to the one before, and
   `agentguard verify-audit` (and the console) checks the chain. A write rule must say
   `approval: true` or `false`. At most 5 pending approvals per caller.
-- [ ] **5. Flow rules.** `untrusted: true` marks a tool whose output can carry someone
+- [x] **5. Flow rules.** `untrusted: true` marks a tool whose output can carry someone
   else's text; `after_untrusted: approve | deny` marks a tool that must not run on that
   text's say-so. The session is tainted when the untrusted call is forwarded; the
   reason names the tool and audit row, never the content.

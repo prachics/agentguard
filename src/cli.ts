@@ -107,7 +107,7 @@ async function start(): Promise<void> {
   const adminKeys = process.env.AGENTGUARD_ADMIN_KEYS ? Keys.parse(process.env.AGENTGUARD_ADMIN_KEYS) : undefined;
   if (values.admin !== undefined && !adminKeys) throw new Error("--admin needs AGENTGUARD_ADMIN_KEYS");
   const databaseUrl = process.env.AGENTGUARD_DATABASE_URL;
-  const needsApproval = Object.values(config.tools).some((rule) => rule.approval);
+  const needsApproval = Object.values(config.tools).some((rule) => rule.approval || rule.after_untrusted === "approve");
   if ((needsApproval || values.admin !== undefined) && !databaseUrl) {
     throw new Error("approvals and the admin API need AGENTGUARD_DATABASE_URL");
   }

@@ -79,6 +79,16 @@ export class Policy {
     return this.rules[tool]?.approval === true;
   }
 
+  /** Whether the tool's output can carry someone else's text (a flow rule's source). */
+  untrusted(tool: string): boolean {
+    return this.rules[tool]?.untrusted === true;
+  }
+
+  /** What happens to a call to the tool once its session has read untrusted output. */
+  afterUntrusted(tool: string): "approve" | "deny" | undefined {
+    return this.rules[tool]?.after_untrusted;
+  }
+
   /** Take one call from the caller's allowance for the tool, if it has a rate limit. */
   admit(tool: string, caller: Caller): Decision {
     const rate = this.rules[tool]?.rate;

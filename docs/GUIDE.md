@@ -184,6 +184,34 @@ The console shows the same check (`GET /admin/audit/verify`). Rows removed from 
 *end* leave a shorter chain that still verifies: keep the reported `head` hash
 somewhere else (a ticket, a daily log line) to notice that too.
 
+## Flow rules
+
+A schema judges one call. A prompt injection arrives in a tool's *output*, and the
+harmful call comes later in the same session. Flow rules remember what a session has
+read:
+
+```yaml
+tools:
+  web__fetch_url:   {allow: true, kind: read, untrusted: true, after_untrusted: approve}
+  mail__read_email: {allow: true, kind: read, untrusted: true}
+  mail__send_email: {allow: true, kind: write, approval: false, after_untrusted: approve}
+  files__delete_file: {allow: true, kind: write, approval: false, after_untrusted: deny}
+```
+
+- `untrusted: true` marks a tool whose output can carry someone else's text: a web
+  page, an email, a record anyone can edit, a third-party service.
+- Once a session has called one, it is **tainted** for the rest of its life. Each tool
+  with `after_untrusted: approve` is then held for an approver (even if its rule says
+  `approval: false`), and each with `after_untrusted: deny` is refused.
+- The taint is set when the untrusted call is forwarded, not when it returns, so a
+  call made while it runs is judged as tainted too. A refused call does not taint.
+- The approver sees why: "held because this session read untrusted content from
+  web__fetch_url at 2026-12-21T14:03:11Z". Neither the reason nor the audit row copies
+  the untrusted content itself.
+- A session is one agent connection (stdio, or one Streamable HTTP session). An agent
+  that opens a new connection starts clean; a deployment that cannot trust its agent
+  to keep one connection should hold writes with `approval: true` instead.
+
 ## The secret guard
 
 ```yaml
